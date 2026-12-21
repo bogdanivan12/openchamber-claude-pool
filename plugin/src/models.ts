@@ -57,8 +57,10 @@ function model(
  * (`opus[1m]`, `sonnet`) asks the user to pick a model once.
  */
 const FALLBACK_MODELS: ClaudeModel[] = [
+  model("claude-opus-5-6", "Opus 5.6", LIMIT_1M),
   model("claude-opus-5-5", "Opus 5.5", LIMIT_1M),
   model("claude-fable-5-1", "Fable 5.1", LIMIT_1M),
+  model("claude-sonnet-5-6", "Sonnet 5.6", LIMIT_1M),
   model("claude-sonnet-5-5", "Sonnet 5.5", LIMIT_1M),
   model("claude-sonnet-5", "Sonnet 5", LIMIT_1M),
   model("claude-haiku-5-5", "Haiku 5.5", LIMIT_1M),

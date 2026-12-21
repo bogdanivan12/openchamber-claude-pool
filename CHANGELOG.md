@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+- Opus 5.6 and Sonnet 5.6 are in the model catalog. They show up as soon as the CLI reports them; before that (first start, signed out) they are in the built-in fallback list, with their full 1M window. Restart OpenChamber to load the updated plugin.
+
 ## 0.4.0
 
 - The switch threshold is gone: the pool uses every account up to its real limit (100% of the 5-hour or weekly window). The "Switching" section and `PUT /api/settings` are removed. `accounts.json` keeps a `threshold` field fixed at 100 so 0.3.x and older can still read it.

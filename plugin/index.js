@@ -54306,8 +54306,10 @@ var init_models = __esm(() => {
   LIMIT_1M = { context: 1e6, output: 128000 };
   LIMIT_200K = { context: 200000, output: 64000 };
   FALLBACK_MODELS = [
+    model("claude-opus-5-6", "Opus 5.6", LIMIT_1M),
     model("claude-opus-5-5", "Opus 5.5", LIMIT_1M),
     model("claude-fable-5-1", "Fable 5.1", LIMIT_1M),
+    model("claude-sonnet-5-6", "Sonnet 5.6", LIMIT_1M),
     model("claude-sonnet-5-5", "Sonnet 5.5", LIMIT_1M),
     model("claude-sonnet-5", "Sonnet 5", LIMIT_1M),
     model("claude-haiku-5-5", "Haiku 5.5", LIMIT_1M),
