@@ -28,6 +28,16 @@ export type ParkedBridge = {
   reportedUsage: Map<string, OpenAIUsage>;
   /** Keys of mid-turn user messages already attached to a tool result. */
   forwardedSteering: Set<string>;
+  /** Keys of promoted tool-result media/updates already attached in this bridge. */
+  forwardedPromotedMedia?: Set<string>;
+  /** Tool call IDs claimed from the current park while async resume work is running. */
+  claimedToolIds?: Set<string>;
+  /** Monotonic counter incremented each time a new park starts on this bridge. */
+  parkEpoch?: number;
+  /** Count of async resume requests (resize / steering push) actively in flight. */
+  activeResumes?: number;
+  /** True once a resume request has claimed continuation for the current park. */
+  streamClaimed?: boolean;
   createdAt: number;
   /** Open input of a chat turn: mid-turn user messages go in here. */
   input?: TurnInput;
@@ -89,7 +99,9 @@ export function findBridgeByPendingTool(
   toolCallId: string,
 ): ParkedBridge | undefined {
   for (const bridge of bridges.values()) {
-    if (bridge.pendingTools.has(toolCallId)) return bridge;
+    if (bridge.pendingTools.has(toolCallId) || bridge.claimedToolIds?.has(toolCallId)) {
+      return bridge;
+    }
   }
   return undefined;
 }

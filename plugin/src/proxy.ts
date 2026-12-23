@@ -93,10 +93,15 @@ import {
 import {
   answeredToolStepIndex,
   answeredToolStepPrompt,
+  answeredToolStepPromptAsync,
   buildConversationTranscript,
   collectSteeringMessages,
+  downscaleAnthropicBlocksAsync,
+  downscaleMcpContentAsync,
+  downscaleSdkPromptAsync,
   extractTextContent,
-  isSyntheticToolMediaMessage,
+  isSyntheticToolMediaAt,
+  isSystemUpdate,
   latestUserPrompt,
   decodeToolMessageContent,
   openaiToolResultToMcpContent,
@@ -530,10 +535,28 @@ function collectToolResults(
     if (msg.role !== "tool" || !msg.tool_call_id) continue;
     results.set(
       msg.tool_call_id,
-      openaiToolResultToMcpContent(decodeToolMessageContent(msg.content)),
+      openaiToolResultToMcpContent(decodeToolMessageContent(msg.content), {
+        resize: false,
+      }),
     );
   }
   return results;
+}
+
+function promotedMediaHash(block: McpToolResultContent): string {
+  // Hash only content identity, never the generated attachment URI index,
+  // which shifts when a new attachment is inserted ahead of an existing PDF.
+  const identity =
+    block.type === "resource"
+      ? {
+          type: "resource",
+          mimeType: block.resource.mimeType,
+          blob: block.resource.blob,
+        }
+      : block.type === "image"
+        ? { type: "image", mimeType: block.mimeType, data: block.data }
+        : { type: "text", text: block.text };
+  return createHash("sha1").update(JSON.stringify(identity)).digest("hex");
 }
 
 /**
@@ -548,6 +571,8 @@ function collectToolResults(
 function attachPromotedToolMedia(
   messages: OpenAIMessage[],
   toolResults: Map<string, McpToolResultContent[]>,
+  pendingTools?: ReadonlyMap<string, unknown>,
+  forwardedPromotedMedia?: Set<string>,
 ): number {
   let lastAssistant = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -557,33 +582,53 @@ function attachPromotedToolMedia(
     }
   }
   const step = messages.slice(lastAssistant + 1);
-  const media = step
-    .filter((msg, index) =>
-      isSyntheticToolMediaMessage(msg, step[index - 1] ?? messages[lastAssistant]),
-    )
+  const occurrences = new Map<string, number>();
+  const candidates = step
+    .filter((_msg, index) => isSyntheticToolMediaAt(messages, lastAssistant + 1 + index))
     .flatMap((msg) =>
-      openaiToolResultToMcpContent(msg.content).filter(
-        (block) => block.type !== "text",
+      openaiToolResultToMcpContent(msg.content, { resize: false }).filter(
+        (block) =>
+          block.type !== "text" || isSystemUpdate(block.text.trim()),
       ),
-    );
-  if (media.length === 0) return 0;
-  const stepToolIds = step
+    )
+    .map((block) => {
+      const hash = promotedMediaHash(block);
+      const occ = occurrences.get(hash) ?? 0;
+      occurrences.set(hash, occ + 1);
+      // Scope keys directly to the active park's forwardedPromotedMedia set
+      // (cleared when pendingTools empties) so dedup survives split requests
+      // even if assistant.tool_calls narrows to the remaining pending call.
+      return { key: `${hash}#${occ}`, block };
+    });
+  const fresh = forwardedPromotedMedia
+    ? candidates.filter((entry) => !forwardedPromotedMedia.has(entry.key))
+    : candidates;
+  const promoted = fresh.map((entry) => entry.block);
+  const mediaCount = promoted.filter((block) => block.type !== "text").length;
+  if (promoted.length === 0) return 0;
+  const allStepToolIds = step
     .filter((msg) => msg.role === "tool" && msg.tool_call_id)
     .map((msg) => msg.tool_call_id!)
     .filter((id) => toolResults.has(id));
-  const target = stepToolIds.at(-1);
+  const pendingStepToolIds = pendingTools
+    ? allStepToolIds.filter((id) => pendingTools.has(id))
+    : allStepToolIds;
+  const target = pendingStepToolIds.at(-1);
   if (!target) return 0;
   const result = toolResults.get(target)!;
   // OpenCode does not say which call produced which file; with several
-  // sibling calls the media rides the last one, labelled as shared.
-  if (stepToolIds.length > 1) {
+  // sibling calls the media rides the last still-pending one, labelled as shared.
+  if (allStepToolIds.length > 1 && mediaCount > 0) {
     result.push({
       type: "text",
       text: "Media attached to the tool results of this step:",
     });
   }
-  result.push(...media);
-  return media.length;
+  result.push(...promoted);
+  if (forwardedPromotedMedia) {
+    for (const entry of fresh) forwardedPromotedMedia.add(entry.key);
+  }
+  return mediaCount;
 }
 
 function selectionFromRequest(
@@ -844,6 +889,44 @@ function requestConfigDir(req: Request): string | undefined {
   return header ? decodeURIComponent(header) : undefined;
 }
 
+function hasClaimedToolInStep(
+  messages: OpenAIMessage[],
+  stepIndex: number,
+  claimedToolIds: ReadonlySet<string>,
+): boolean {
+  for (let i = stepIndex + 1; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg?.role === "tool" && msg.tool_call_id && claimedToolIds.has(msg.tool_call_id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUnforwardedSteering(
+  messages: OpenAIMessage[],
+  forwardedSteering: ReadonlySet<string>,
+): boolean {
+  return collectSteeringMessages(messages, { resize: false }).some((m) => {
+    const key = createHash("sha1").update(m.key).digest("hex");
+    return !forwardedSteering.has(key);
+  });
+}
+
+function resumingConflictResponse(conversationKey: string): Response {
+  log.warn("[opencode-claude] rejected a conflicting resume (409)", { conversationKey });
+  return Response.json(
+    {
+      error: {
+        message: "Turn is already resuming with these tool results.",
+        type: "conflict_error",
+        code: "claude_turn_resuming",
+      },
+    },
+    { status: 409 },
+  );
+}
+
 async function handleChatCompletions(
   req: Request,
   body: ChatCompletionRequest,
@@ -900,12 +983,6 @@ async function handleChatCompletions(
 
   // Resume a parked bridge if OpenCode returned tool results.
   const toolResults = collectToolResults(messages);
-  const promotedMedia = attachPromotedToolMedia(messages, toolResults);
-  if (promotedMedia > 0) {
-    log.info("[opencode-claude] attached promoted tool-result media", {
-      count: promotedMedia,
-    });
-  }
   // Only a chat turn continues a parked turn. A summary or generate request
   // carries the chat's tool results too, and the chat's turn may still be
   // parked on them (background compaction leaves it running).
@@ -941,91 +1018,166 @@ async function handleChatCompletions(
       existing = undefined;
     }
   }
+  if (existing && metaKind === null && existing.pendingTools.size === 0 && existing.streamClaimed) {
+    const stepIdx = answeredToolStepIndex(messages);
+    if (
+      stepIdx !== null &&
+      existing.claimedToolIds &&
+      hasClaimedToolInStep(messages, stepIdx, existing.claimedToolIds) &&
+      ((existing.activeResumes ?? 0) > 0 ||
+        !hasUnforwardedSteering(messages, existing.forwardedSteering))
+    ) {
+      return resumingConflictResponse(existing.conversationKey);
+    }
+  }
   if (existing && existing.pendingTools.size > 0) {
-    let resolved = 0;
+    const promotedMedia = attachPromotedToolMedia(
+      messages,
+      toolResults,
+      existing.pendingTools,
+      (existing.forwardedPromotedMedia ??= new Set()),
+    );
+    if (promotedMedia > 0) {
+      log.info("[opencode-claude] attached promoted tool-result media", {
+        count: promotedMedia,
+      });
+    }
     // User messages sent while the tool ran ride the last tool result
     // resolved now. Results of one park can arrive over several resume
     // requests that all still carry the same queued messages after a tool
     // result, so the bridge remembers what it forwarded: each reaches Claude
     // exactly once.
-    const freshSteering = collectSteeringMessages(messages)
+    const freshSteering = collectSteeringMessages(messages, { resize: false })
       .map((m) => ({
         key: createHash("sha1").update(m.key).digest("hex"),
         blocks: m.blocks,
         prompt: m.prompt,
       }))
       .filter((m) => !existing!.forwardedSteering.has(m.key));
-    const steering = freshSteering.flatMap((m) => m.blocks);
+    const steeringBlocks = freshSteering.flatMap((m) => m.blocks);
     const resolvable = [...existing.pendingTools.keys()].filter((id) =>
       toolResults.has(id),
     );
     const steeringToolId =
-      steering.length > 0 ? resolvable.at(-1) : undefined;
-    // An open turn input takes them as the user's own messages, ahead of the
-    // results. Inside a tool result Claude reads them as tool output, which
-    // it may rightly distrust as an injected instruction.
+      steeringBlocks.length > 0 ? resolvable.at(-1) : undefined;
     const steerAsInput = steeringToolId !== undefined && existing.input && !existing.input.ended();
-    if (steerAsInput) {
-      for (const m of freshSteering) await existing.input!.push(m.prompt);
-    }
+
+    // Claim all resolvable tool calls, steering keys, and (when this request
+    // completes the park) the one-shot continuation synchronously BEFORE any
+    // async resize/steering await, so overlapping resume requests can never
+    // resolve the same tool twice or both consume the parked stream.
+    const claimed: Array<{ toolId: string; tool: ParkedToolCall; rawResult: McpToolResultContent[] }> = [];
+    const claimedIds = (existing.claimedToolIds ??= new Set());
     for (const [toolId, tool] of existing.pendingTools) {
-      const result = toolResults.get(toolId);
-      if (result !== undefined) {
-        tool.resolve(
-          toolId === steeringToolId && !steerAsInput ? withSteering(result, steering) : result,
-        );
+      const rawResult = toolResults.get(toolId);
+      if (rawResult !== undefined) {
+        claimed.push({ toolId, tool, rawResult });
         existing.pendingTools.delete(toolId);
-        resolved++;
+        claimedIds.add(toolId);
       }
     }
+    const resolved = claimed.length;
     if (steeringToolId) {
       for (const m of freshSteering) existing.forwardedSteering.add(m.key);
-      // The history now ends at the steering message: a later revert to
-      // before it rewinds to where the turn was when it arrived.
-      if (!existing.metaKind) {
-        const prints = userHistoryFingerprints(messages);
-        if (prints.length > 0) {
-          recordTurnStart(existing.conversationKey, { count: prints.length, hash: prints.at(-1)! });
-        }
-      }
-      log.info("[opencode-claude] forwarding mid-turn user messages", {
-        conversationKey: existing.conversationKey,
-        blocks: steering.length,
-      });
     }
-    if (existing.pendingTools.size === 0 && existing.continueStream) {
+    const parkEpoch = existing.parkEpoch ?? 0;
+    const claimContinuation =
+      existing.pendingTools.size === 0 &&
+      Boolean(existing.continueStream) &&
+      !existing.streamClaimed;
+    const continueStream = claimContinuation ? existing.continueStream : undefined;
+    if (claimContinuation) {
+      existing.streamClaimed = true;
+      existing.forwardedPromotedMedia?.clear();
+    }
+    const hasActiveWork = resolved > 0 || steeringToolId !== undefined;
+    if (hasActiveWork) {
+      existing.activeResumes = (existing.activeResumes ?? 0) + 1;
+    }
+
+    let steering: McpToolResultContent[] = [];
+    try {
+      // An open turn input takes steering as the user's own messages, ahead of
+      // the results. Inside a tool result Claude reads them as tool output,
+      // which it may rightly distrust as an injected instruction.
+      if (steerAsInput) {
+        for (const m of freshSteering) {
+          const prompt = Array.isArray(m.prompt)
+            ? await downscaleAnthropicBlocksAsync(m.prompt)
+            : m.prompt;
+          await existing.input!.push(prompt);
+        }
+      } else if (steeringToolId !== undefined) {
+        steering = await downscaleMcpContentAsync(steeringBlocks);
+      }
+      for (const entry of claimed) {
+        const result = await downscaleMcpContentAsync(entry.rawResult);
+        entry.tool.resolve(
+          entry.toolId === steeringToolId && !steerAsInput
+            ? withSteering(result, steering)
+            : result,
+        );
+      }
+      if (steeringToolId) {
+        // The history now ends at the steering message: a later revert to
+        // before it rewinds to where the turn was when it arrived.
+        if (!existing.metaKind) {
+          const prints = userHistoryFingerprints(messages);
+          if (prints.length > 0) {
+            recordTurnStart(existing.conversationKey, { count: prints.length, hash: prints.at(-1)! });
+          }
+        }
+        log.info("[opencode-claude] forwarding mid-turn user messages", {
+          conversationKey: existing.conversationKey,
+          blocks: steeringBlocks.length,
+        });
+      }
+    } finally {
+      if (hasActiveWork) {
+        existing.activeResumes = Math.max(0, (existing.activeResumes ?? 0) - 1);
+      }
+    }
+    if (continueStream) {
       log.info("[opencode-claude] resuming parked bridge", {
         conversationKey: existing.conversationKey,
         resolved,
       });
       return stream
         ? streamOpenAIResponse(
-            existing.continueStream(),
+            continueStream(),
             body.model || model,
             existing,
           )
         : collectTurnResponse(
-            existing.continueStream(),
+            continueStream(),
             body.model || model,
             existing,
           );
     }
     // Still parked — do not start a parallel Claude turn (OpenCode may retry
-    // or send a follow-up before tool results arrive). Re-emit pending calls.
-    // Also covers partial tool results (resolved > 0 but others still pending).
-    if (existing.pendingTools.size > 0) {
+    // or send a follow-up before tool results arrive). Re-emit only the live
+    // pending calls if this park is still open; if another resume superseded
+    // or completed the park while we awaited resize, return 409 instead of
+    // re-emitting a stale snapshot.
+    if (
+      (existing.parkEpoch ?? 0) === parkEpoch &&
+      existing.pendingTools.size > 0 &&
+      !existing.streamClaimed
+    ) {
+      const livePending = [...existing.pendingTools.values()];
       log.info("[opencode-claude] re-emitting parked tool_calls", {
         conversationKey: existing.conversationKey,
-        pending: existing.pendingTools.size,
+        pending: livePending.length,
         resolved,
       });
       const parkedEvents = (async function* () {
-        yield { type: "__park__", tools: [...existing!.pendingTools.values()] };
+        yield { type: "__park__", tools: livePending };
       })();
       return stream
         ? streamOpenAIResponse(parkedEvents, body.model || model, existing)
         : collectTurnResponse(parkedEvents, body.model || model, existing);
     }
+    return resumingConflictResponse(existing.conversationKey);
   }
 
   // Everything from here spawns a claude process. One chat spawns one at a
@@ -1202,10 +1354,10 @@ async function startNewTurn(input: {
   }
   const prompt =
     answeredStep !== null
-      ? answeredToolStepPrompt(messages, answeredStep)
+      ? answeredToolStepPrompt(messages, answeredStep, { resize: false })
       : summaryResume
-        ? latestUserPrompt(messages.slice(0, summaryResume.promptIndex + 1))
-        : latestUserPrompt(messages);
+        ? latestUserPrompt(messages.slice(0, summaryResume.promptIndex + 1), { resize: false })
+        : latestUserPrompt(messages, { resize: false });
   // History the prompt does not carry itself.
   const priorMessages =
     answeredStep !== null ? messages.slice(0, answeredStep) : priorMessagesOf(messages);
@@ -1458,9 +1610,11 @@ async function startNewTurn(input: {
     );
   }
   const turnPrompt =
-    answeredStep !== null && missedMessages.length > 0
-      ? answeredToolStepPrompt(messages, answeredStep, { otherModel: true })
-      : prompt;
+    answeredStep !== null
+      ? await answeredToolStepPromptAsync(messages, answeredStep, {
+          otherModel: missedMessages.length > 0,
+        })
+      : await downscaleSdkPromptAsync(prompt);
   const contextualPrompt = withConversationContext(turnPrompt, transcript, Boolean(resume));
 
   const mcpServers =
@@ -1703,6 +1857,11 @@ async function startNewTurn(input: {
     pendingTools,
     reportedUsage: new Map(),
     forwardedSteering: new Set(),
+    forwardedPromotedMedia: new Set(),
+    claimedToolIds: new Set(),
+    parkEpoch: 0,
+    activeResumes: 0,
+    streamClaimed: false,
     createdAt: Date.now(),
     input: turnInput,
     configDir,
@@ -1777,6 +1936,9 @@ async function startNewTurn(input: {
           (settled || pendingTools.size >= expectedParallelGroup(messageToolNames))
         ) {
           settled = false;
+          bridge.parkEpoch = (bridge.parkEpoch ?? 0) + 1;
+          bridge.streamClaimed = false;
+          bridge.claimedToolIds?.clear();
           armParkReap();
           handedOff = true;
           yield { type: "__park__", tools: [...pendingTools.values()] };

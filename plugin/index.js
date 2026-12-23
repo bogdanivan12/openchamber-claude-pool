@@ -55498,8 +55498,9 @@ function findBridgeByConversation(conversationKey) {
 }
 function findBridgeByPendingTool(toolCallId) {
   for (const bridge of bridges.values()) {
-    if (bridge.pendingTools.has(toolCallId))
+    if (bridge.pendingTools.has(toolCallId) || bridge.claimedToolIds?.has(toolCallId)) {
       return bridge;
+    }
   }
   return;
 }
@@ -55565,7 +55566,7 @@ async function clearAllBridges() {
 }
 
 // plugin/src/proxy.ts
-import { createHash as createHash4, randomUUID } from "node:crypto";
+import { createHash as createHash5, randomUUID } from "node:crypto";
 
 // plugin/src/host.ts
 function currentHost(env = process.env) {
@@ -55584,7 +55585,269 @@ import { homedir as homedir6 } from "node:os";
 import { dirname as dirname6, isAbsolute as isAbsolute3, join as join7, parse as parse8 } from "node:path";
 
 // plugin/src/prompt.ts
+import { createHash as createHash3 } from "node:crypto";
+
+// plugin/src/image-resize.ts
+import { spawn as spawn2, spawnSync as spawnSync2 } from "node:child_process";
 import { createHash as createHash2 } from "node:crypto";
+var DEFAULT_MAX_IMAGE_EDGE = 1568;
+var RESIZE_CACHE_MAX = 64;
+var RESIZE_TIMEOUT_MS = 5000;
+var MAX_RESIZED_RAW_BYTES = 3750000;
+var resizeCache = new Map;
+function maxImageEdge() {
+  const raw = process.env.OPENCODE_CLAUDE_MAX_IMAGE_EDGE?.trim();
+  const parsed = raw ? Number(raw) : NaN;
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : DEFAULT_MAX_IMAGE_EDGE;
+}
+function imageDimensionsFromBuffer(buf, mediaType) {
+  const mt = mediaType.toLowerCase();
+  if (mt === "image/png" || buf.length >= 24 && buf[0] === 137 && buf[1] === 80) {
+    if (buf.length >= 24 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71 && buf[4] === 13 && buf[5] === 10 && buf[6] === 26 && buf[7] === 10 && buf.toString("ascii", 12, 16) === "IHDR") {
+      const width = buf.readUInt32BE(16);
+      const height = buf.readUInt32BE(20);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    return null;
+  }
+  if (mt === "image/jpeg" || mt === "image/jpg" || buf.length >= 4 && buf[0] === 255 && buf[1] === 216) {
+    let offset = 2;
+    while (offset + 9 < buf.length) {
+      if (buf[offset] !== 255) {
+        offset++;
+        continue;
+      }
+      const marker = buf[offset + 1];
+      if (marker === 255) {
+        offset++;
+        continue;
+      }
+      if (marker === 216 || marker === 217 || marker >= 208 && marker <= 215) {
+        offset += 2;
+        continue;
+      }
+      const segLen = buf.readUInt16BE(offset + 2);
+      if (segLen < 2 || offset + 2 + segLen > buf.length)
+        return null;
+      if (marker >= 192 && marker <= 195 || marker >= 197 && marker <= 199 || marker >= 201 && marker <= 203 || marker >= 205 && marker <= 207) {
+        const height = buf.readUInt16BE(offset + 5);
+        const width = buf.readUInt16BE(offset + 7);
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      offset += 2 + segLen;
+    }
+    return null;
+  }
+  return null;
+}
+var RESIZE_PY = [
+  "import io, sys",
+  "try:",
+  "    from PIL import Image, ImageOps",
+  "except ImportError:",
+  "    sys.exit(3)",
+  "max_edge = int(sys.argv[1])",
+  "fmt = sys.argv[2]",
+  "raw = sys.stdin.buffer.read()",
+  "im = Image.open(io.BytesIO(raw))",
+  "im = ImageOps.exif_transpose(im)",
+  "w, h = im.size",
+  "edge = max(w, h)",
+  "if edge <= max_edge:",
+  "    sys.exit(2)",
+  "orig_mode = im.mode",
+  "if orig_mode == 'P':",
+  "    im = im.convert('RGBA' if 'transparency' in im.info else 'RGB')",
+  "elif orig_mode == 'PA':",
+  "    im = im.convert('RGBA')",
+  "elif orig_mode == '1':",
+  "    im = im.convert('L')",
+  "scale = max_edge / float(edge)",
+  "nw = max(1, int(round(w * scale)))",
+  "nh = max(1, int(round(h * scale)))",
+  "im = im.resize((nw, nh), Image.LANCZOS)",
+  "out = io.BytesIO()",
+  "if fmt == 'JPEG':",
+  "    if im.mode not in ('RGB', 'L'):",
+  "        im = im.convert('RGB')",
+  "    im.save(out, format='JPEG', quality=85, optimize=True)",
+  "else:",
+  "    if orig_mode == 'P' and im.mode == 'RGB':",
+  "        im = im.quantize(colors=256, dither=Image.Dither.NONE)",
+  "    im.save(out, format='PNG', optimize=True)",
+  "sys.stdout.buffer.write(out.getvalue())"
+].join(`
+`);
+var pythonAvailable = null;
+function rememberCached(key, value) {
+  resizeCache.delete(key);
+  resizeCache.set(key, value);
+  if (resizeCache.size > RESIZE_CACHE_MAX) {
+    const oldest = resizeCache.keys().next().value;
+    if (oldest !== undefined)
+      resizeCache.delete(oldest);
+  }
+}
+function prepareResizeCandidate(data, mediaType, edgeLimit) {
+  const original = { data, mediaType };
+  if (edgeLimit <= 0 || pythonAvailable === false)
+    return { cached: original, original };
+  const mt = mediaType.toLowerCase();
+  if (mt !== "image/png" && mt !== "image/jpeg" && mt !== "image/jpg")
+    return { cached: original, original };
+  if (data.length < 1024)
+    return { cached: original, original };
+  let buf;
+  try {
+    buf = Buffer.from(data, "base64");
+  } catch {
+    return { cached: original, original };
+  }
+  const dims = imageDimensionsFromBuffer(buf, mt);
+  if (!dims || Math.max(dims.width, dims.height) <= edgeLimit)
+    return { cached: original, original };
+  const key = `${edgeLimit}:${mt}:${createHash2("sha256").update(buf).digest("hex")}`;
+  const cached = resizeCache.get(key);
+  if (cached)
+    return { cached, original };
+  const fmt = mt === "image/png" ? "PNG" : "JPEG";
+  return { candidate: { key, buf, fmt, mt, original }, original };
+}
+function finalizeResizeResult(candidate, status, stdout, error) {
+  const { key, buf, mt, original } = candidate;
+  if (error) {
+    if (error.code === "ENOENT") {
+      pythonAvailable = false;
+    } else {
+      rememberCached(key, original);
+    }
+    return original;
+  }
+  if (status === 3) {
+    pythonAvailable = false;
+    return original;
+  }
+  if (status !== 0 || stdout.length === 0) {
+    rememberCached(key, original);
+    return original;
+  }
+  pythonAvailable = true;
+  if (stdout.length > MAX_RESIZED_RAW_BYTES && stdout.length >= buf.length) {
+    rememberCached(key, original);
+    return original;
+  }
+  const out = { data: stdout.toString("base64"), mediaType: mt === "image/jpg" ? "image/jpeg" : mt };
+  rememberCached(key, out);
+  return out;
+}
+function maybeDownscaleBase64Image(data, mediaType, edgeLimit = maxImageEdge()) {
+  const prep = prepareResizeCandidate(data, mediaType, edgeLimit);
+  if (prep.cached || !prep.candidate)
+    return prep.cached ?? prep.original;
+  const { buf, fmt } = prep.candidate;
+  const res = spawnSync2("python3", ["-I", "-c", RESIZE_PY, String(edgeLimit), fmt], {
+    input: buf,
+    maxBuffer: 32 * 1024 * 1024,
+    timeout: RESIZE_TIMEOUT_MS,
+    stdio: ["pipe", "pipe", "ignore"]
+  });
+  return finalizeResizeResult(prep.candidate, res.status, Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.alloc(0), res.error);
+}
+var asyncResizerOverride = null;
+function maybeDownscaleBase64ImageAsync(data, mediaType, edgeLimit = maxImageEdge()) {
+  if (asyncResizerOverride)
+    return asyncResizerOverride(data, mediaType, edgeLimit);
+  const prep = prepareResizeCandidate(data, mediaType, edgeLimit);
+  if (prep.cached || !prep.candidate)
+    return Promise.resolve(prep.cached ?? prep.original);
+  const candidate = prep.candidate;
+  const maxStdoutBytes = 32 * 1024 * 1024;
+  return new Promise((resolve) => {
+    let settled = false;
+    let totalBytes = 0;
+    const chunks = [];
+    const finish = (status, error) => {
+      if (settled)
+        return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(finalizeResizeResult(candidate, status, error ? Buffer.alloc(0) : Buffer.concat(chunks, totalBytes), error));
+    };
+    const child = spawn2("python3", ["-I", "-c", RESIZE_PY, String(edgeLimit), candidate.fmt], {
+      stdio: ["pipe", "pipe", "ignore"]
+    });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      const err = new Error("image resize timed out");
+      err.code = "ETIMEDOUT";
+      finish(null, err);
+    }, RESIZE_TIMEOUT_MS);
+    timer.unref?.();
+    child.on("error", (err) => finish(null, err));
+    child.stdout.on("data", (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > maxStdoutBytes) {
+        child.kill("SIGKILL");
+        const err = new Error("image resize output exceeded maxBuffer");
+        err.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+        finish(null, err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.on("close", (code) => finish(code));
+    child.stdin.on("error", () => {});
+    child.stdin.end(candidate.buf);
+  });
+}
+
+// plugin/src/prompt.ts
+function maybeResizeSync(data, mediaType, resize) {
+  return resize ? maybeDownscaleBase64Image(data, mediaType) : { data, mediaType };
+}
+async function downscaleAnthropicBlocksAsync(blocks) {
+  return Promise.all(blocks.map(async (block) => {
+    if (block.type !== "image" || block.source.type !== "base64")
+      return block;
+    const resized = await maybeDownscaleBase64ImageAsync(block.source.data, block.source.media_type);
+    if (resized.data === block.source.data && resized.mediaType === block.source.media_type) {
+      return block;
+    }
+    return {
+      type: "image",
+      source: {
+        type: "base64",
+        media_type: resized.mediaType,
+        data: resized.data
+      }
+    };
+  }));
+}
+async function downscaleMcpContentAsync(blocks) {
+  return Promise.all(blocks.map(async (block) => {
+    if (block.type !== "image")
+      return block;
+    const resized = await maybeDownscaleBase64ImageAsync(block.data, block.mimeType);
+    if (resized.data === block.data && resized.mediaType === block.mimeType)
+      return block;
+    return {
+      type: "image",
+      data: resized.data,
+      mimeType: resized.mediaType
+    };
+  }));
+}
+async function downscaleSdkPromptAsync(prompt) {
+  if (typeof prompt === "string" || !Array.isArray(prompt.message.content))
+    return prompt;
+  return {
+    ...prompt,
+    message: {
+      ...prompt.message,
+      content: await downscaleAnthropicBlocksAsync(prompt.message.content)
+    }
+  };
+}
 function parseDataUrl(url) {
   const match = /^data:([^;,]+)?(?:;[^,]*)?;base64,(.+)$/i.exec(url.trim());
   if (!match)
@@ -55615,17 +55878,18 @@ ${trimmed}`;
   }
   blocks.push({ type: "text", text: trimmed });
 }
-function pushDataUrl(blocks, url) {
+function pushDataUrl(blocks, url, resize = true) {
   const parsed = parseDataUrl(url);
   if (!parsed)
     return false;
   if (mediaLooksLikeImage(parsed.mediaType)) {
+    const resized = maybeResizeSync(parsed.data, parsed.mediaType, resize);
     blocks.push({
       type: "image",
       source: {
         type: "base64",
-        media_type: parsed.mediaType,
-        data: parsed.data
+        media_type: resized.mediaType,
+        data: resized.data
       }
     });
     return true;
@@ -55665,7 +55929,7 @@ function pushRemoteUrl(blocks, url, mediaTypeHint) {
     source: { type: "url", url }
   });
 }
-function convertPart(part, blocks) {
+function convertPart(part, blocks, resize = true) {
   if (!part || typeof part !== "object")
     return;
   const p = part;
@@ -55679,7 +55943,7 @@ function convertPart(part, blocks) {
     const url = typeof imageUrl === "string" ? imageUrl : imageUrl && typeof imageUrl === "object" && typeof imageUrl.url === "string" ? imageUrl.url : null;
     if (!url)
       return;
-    if (pushDataUrl(blocks, url))
+    if (pushDataUrl(blocks, url, resize))
       return;
     if (isHttpUrl(url))
       pushRemoteUrl(blocks, url);
@@ -55691,18 +55955,19 @@ function convertPart(part, blocks) {
     if (source && typeof source === "object") {
       const s = source;
       if (s.type === "base64" && typeof s.data === "string") {
+        const resized = maybeResizeSync(s.data, typeof s.media_type === "string" ? s.media_type : mediaType, resize);
         blocks.push({
           type: "image",
           source: {
             type: "base64",
-            media_type: typeof s.media_type === "string" ? s.media_type : mediaType,
-            data: s.data
+            media_type: resized.mediaType,
+            data: resized.data
           }
         });
         return;
       }
       if (s.type === "url" && typeof s.url === "string") {
-        if (pushDataUrl(blocks, s.url))
+        if (pushDataUrl(blocks, s.url, resize))
           return;
         if (isHttpUrl(s.url))
           pushRemoteUrl(blocks, s.url, mediaType);
@@ -55711,21 +55976,22 @@ function convertPart(part, blocks) {
     }
     const image = p.image;
     if (typeof image === "string") {
-      if (pushDataUrl(blocks, image))
+      if (pushDataUrl(blocks, image, resize))
         return;
       if (isHttpUrl(image)) {
         pushRemoteUrl(blocks, image, mediaType);
         return;
       }
+      const resized = maybeResizeSync(image, mediaType, resize);
       blocks.push({
         type: "image",
-        source: { type: "base64", media_type: mediaType, data: image }
+        source: { type: "base64", media_type: resized.mediaType, data: resized.data }
       });
       return;
     }
     if (image instanceof URL) {
       const href = image.toString();
-      if (pushDataUrl(blocks, href))
+      if (pushDataUrl(blocks, href, resize))
         return;
       if (isHttpUrl(href))
         pushRemoteUrl(blocks, href, mediaType);
@@ -55734,7 +56000,7 @@ function convertPart(part, blocks) {
     if (image && typeof image === "object" && "url" in image) {
       const url = image.url;
       if (typeof url === "string") {
-        if (pushDataUrl(blocks, url))
+        if (pushDataUrl(blocks, url, resize))
           return;
         if (isHttpUrl(url))
           pushRemoteUrl(blocks, url, mediaType);
@@ -55759,7 +56025,7 @@ function convertPart(part, blocks) {
         return;
       }
       if (s.type === "url" && typeof s.url === "string") {
-        if (pushDataUrl(blocks, s.url))
+        if (pushDataUrl(blocks, s.url, resize))
           return;
         if (isHttpUrl(s.url))
           pushRemoteUrl(blocks, s.url, mediaType);
@@ -55769,7 +56035,7 @@ function convertPart(part, blocks) {
     const data = typeof p.data === "string" ? p.data : null;
     if (data) {
       if (/^data:/i.test(data)) {
-        pushDataUrl(blocks, data);
+        pushDataUrl(blocks, data, resize);
         return;
       }
       blocks.push({
@@ -55788,16 +56054,17 @@ function convertPart(part, blocks) {
     const b64 = typeof p.data === "string" ? p.data : null;
     const mediaType = typeof p.media_type === "string" ? p.media_type : "image/png";
     if (url) {
-      if (pushDataUrl(blocks, url))
+      if (pushDataUrl(blocks, url, resize))
         return;
       if (isHttpUrl(url))
         pushRemoteUrl(blocks, url, mediaType);
       return;
     }
     if (b64) {
+      const resized = maybeResizeSync(b64, mediaType, resize);
       blocks.push({
         type: "image",
-        source: { type: "base64", media_type: mediaType, data: b64 }
+        source: { type: "base64", media_type: resized.mediaType, data: resized.data }
       });
     }
     return;
@@ -55810,7 +56077,7 @@ function convertPart(part, blocks) {
     const name = typeof file.filename === "string" ? file.filename : typeof p.filename === "string" ? p.filename : "";
     const mediaType = typeof file.media_type === "string" ? file.media_type : typeof file.mime_type === "string" ? file.mime_type : typeof file.mime === "string" ? file.mime : mediaLooksLikePdf("", name) ? "application/pdf" : "application/octet-stream";
     if (url) {
-      if (pushDataUrl(blocks, url))
+      if (pushDataUrl(blocks, url, resize))
         return;
       if (isHttpUrl(url)) {
         pushRemoteUrl(blocks, url, mediaType || name);
@@ -55821,13 +56088,14 @@ function convertPart(part, blocks) {
     }
     if (data) {
       if (/^data:/i.test(data)) {
-        pushDataUrl(blocks, data);
+        pushDataUrl(blocks, data, resize);
         return;
       }
       if (mediaLooksLikeImage(mediaType)) {
+        const resized = maybeResizeSync(data, mediaType, resize);
         blocks.push({
           type: "image",
-          source: { type: "base64", media_type: mediaType, data }
+          source: { type: "base64", media_type: resized.mediaType, data: resized.data }
         });
       } else {
         blocks.push({
@@ -55843,13 +56111,108 @@ function convertPart(part, blocks) {
   }
 }
 var SYNTHETIC_TOOL_MEDIA_PROMPT = "Attached media from tool result:";
-function isSyntheticToolMediaMessage(msg, previous) {
+var TOOL_MEDIA_LABEL_PREFIXES = [
+  "Image read successfully:",
+  "Document read successfully:"
+];
+var MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|pdf)$/i;
+var SYSTEM_UPDATE_BLOCK = /<system-update>[\s\S]*?<\/system-update>/g;
+function stripSystemUpdates(text) {
+  return text.replace(SYSTEM_UPDATE_BLOCK, " ");
+}
+function addMediaPath(out, raw) {
+  const cleaned = raw.trim().replace(/\s+\[[^\]]+\]$/, "").trim();
+  if (!cleaned || !MEDIA_EXT_RE.test(cleaned))
+    return;
+  out.add(cleaned);
+  const base = cleaned.split(/[\\/]/).pop();
+  if (base)
+    out.add(base);
+}
+function extractPathsFromArgs(rawArgs, out) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawArgs);
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return;
+  const obj = parsed;
+  for (const key of ["path", "filePath", "file_path"]) {
+    const value = obj[key];
+    if (typeof value === "string")
+      addMediaPath(out, value);
+  }
+}
+function collectPrecedingToolStepPaths(messages, toolEndIndex) {
+  const paths = new Set;
+  for (let j = toolEndIndex;j >= 0; j--) {
+    const m = messages[j];
+    if (m?.role === "tool") {
+      for (const line of extractTextContent(decodeToolMessageContent(m.content)).split(/\r?\n/)) {
+        const trimmed = line.trim();
+        for (const prefix of TOOL_MEDIA_LABEL_PREFIXES) {
+          if (trimmed.startsWith(prefix)) {
+            addMediaPath(paths, trimmed.slice(prefix.length));
+          }
+        }
+      }
+      continue;
+    }
+    if (m?.role === "assistant") {
+      for (const call of m.tool_calls ?? []) {
+        if (call?.function?.arguments) {
+          extractPathsFromArgs(call.function.arguments, paths);
+        }
+      }
+      break;
+    }
+    break;
+  }
+  return paths;
+}
+function isToolMediaLabelText(text, stepPaths) {
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0)
+    return false;
+  return lines.every((line) => {
+    if (line === SYNTHETIC_TOOL_MEDIA_PROMPT)
+      return true;
+    if (TOOL_MEDIA_LABEL_PREFIXES.some((prefix) => line.startsWith(prefix)))
+      return true;
+    return stepPaths.has(line);
+  });
+}
+function isSyntheticToolMediaAt(messages, index) {
+  const msg = messages[index];
   if (msg?.role !== "user")
     return false;
-  const text = extractTextContent(msg.content).trim();
+  const text = stripSystemUpdates(extractTextContent(msg.content)).trim();
   if (text === SYNTHETIC_TOOL_MEDIA_PROMPT)
     return true;
-  return !text && previous?.role === "tool" && contentHasAttachments(msg.content);
+  if (!contentHasAttachments(msg.content))
+    return false;
+  let j = index - 1;
+  while (j >= 0 && messages[j]?.role === "user") {
+    if (!contentHasAttachments(messages[j].content))
+      return false;
+    j--;
+  }
+  if (j < 0 || messages[j]?.role !== "tool")
+    return false;
+  if (!text)
+    return index === j + 1;
+  const stepPaths = collectPrecedingToolStepPaths(messages, j);
+  if (!isToolMediaLabelText(text, stepPaths))
+    return false;
+  for (let k = j + 1;k < index; k++) {
+    const mid = messages[k];
+    const midText = stripSystemUpdates(extractTextContent(mid.content)).trim();
+    if (!isToolMediaLabelText(midText, stepPaths))
+      return false;
+  }
+  return true;
 }
 function extractTextContent(content) {
   if (typeof content === "string")
@@ -55878,13 +56241,13 @@ function fingerprintedUserMessages(messages) {
   const entries = [];
   for (let i = 0;i < messages.length; i++) {
     const msg = messages[i];
-    if (msg?.role !== "user" || isSyntheticToolMediaMessage(msg, messages[i - 1]))
+    if (msg?.role !== "user" || isSyntheticToolMediaAt(messages, i))
       continue;
     const text = extractTextContent(msg.content).replace(SYSTEM_REMINDER_BLOCK, " ").replace(/\s+/g, " ").trim();
     const identity = text || (contentHasAttachments(msg.content) ? "\x00attachments" : "");
     if (!identity)
       continue;
-    entries.push({ index: i, print: createHash2("sha1").update(identity).digest("hex").slice(0, 16) });
+    entries.push({ index: i, print: createHash3("sha1").update(identity).digest("hex").slice(0, 16) });
   }
   return entries;
 }
@@ -55898,21 +56261,22 @@ function contentHasAttachments(content) {
     return type === "image_url" || type === "input_image" || type === "file" || type === "input_file" || type === "image" || type === "document";
   });
 }
-function openaiContentToAnthropicBlocks(content) {
+function openaiContentToAnthropicBlocks(content, options) {
   if (typeof content === "string") {
     const text = content.trim();
     return text ? [{ type: "text", text }] : [];
   }
   if (!Array.isArray(content))
     return [];
+  const resize = options?.resize ?? true;
   const blocks = [];
   for (const part of content)
-    convertPart(part, blocks);
+    convertPart(part, blocks, resize);
   return blocks;
 }
-function openaiToolResultToMcpContent(content) {
+function openaiToolResultToMcpContent(content, options) {
   const result = [];
-  for (const block of openaiContentToAnthropicBlocks(content)) {
+  for (const block of openaiContentToAnthropicBlocks(content, options)) {
     if (block.type === "text") {
       result.push(block);
       continue;
@@ -55995,7 +56359,7 @@ function latestUserTurn(messages) {
       if (turn.length > 0)
         break;
       toolStep = true;
-    } else if (msg?.role === "user" && !isSyntheticToolMediaMessage(msg, messages[i - 1])) {
+    } else if (msg?.role === "user" && !isSyntheticToolMediaAt(messages, i)) {
       turn.unshift(i);
       if (toolStep)
         break;
@@ -56003,8 +56367,8 @@ function latestUserTurn(messages) {
   }
   return turn;
 }
-function userMessagePrompt(content) {
-  const blocks = contentHasAttachments(content) ? openaiContentToAnthropicBlocks(content) : [];
+function userMessagePrompt(content, options) {
+  const blocks = contentHasAttachments(content) ? openaiContentToAnthropicBlocks(content, options) : [];
   if (blocks.length > 0)
     return blocks;
   const text = extractTextContent(content).trim();
@@ -56013,8 +56377,8 @@ function userMessagePrompt(content) {
   const hasParts = Array.isArray(content) && content.some((part) => !part || typeof part !== "object" || !("type" in part) || part.type !== "text");
   return hasParts ? UNRELAYABLE_USER_MESSAGE : "";
 }
-function latestUserPrompt(messages) {
-  const parts = latestUserTurn(messages).map((i) => userMessagePrompt(messages[i].content)).filter((part) => part.length > 0);
+function latestUserPrompt(messages, options) {
+  const parts = latestUserTurn(messages).map((i) => userMessagePrompt(messages[i].content, options)).filter((part) => part.length > 0);
   if (parts.every((part) => typeof part === "string")) {
     return parts.join(`
 
@@ -56029,7 +56393,7 @@ function latestUserPrompt(messages) {
     parent_tool_use_id: null
   };
 }
-function collectSteeringMessages(messages) {
+function collectSteeringMessages(messages, options) {
   let lastTool = -1;
   for (let i = 0;i < messages.length; i++) {
     if (messages[i]?.role === "tool")
@@ -56041,17 +56405,21 @@ function collectSteeringMessages(messages) {
   const occurrences = new Map;
   for (let i = 0;i < messages.length; i++) {
     const msg = messages[i];
-    if (msg?.role !== "user" || isSyntheticToolMediaMessage(msg, messages[i - 1]))
+    if (msg?.role !== "user" || isSyntheticToolMediaAt(messages, i))
       continue;
     const identity = JSON.stringify(msg.content ?? null);
     const nth = occurrences.get(identity) ?? 0;
     occurrences.set(identity, nth + 1);
     if (i <= lastTool)
       continue;
-    const content = openaiToolResultToMcpContent(msg.content);
+    const content = openaiToolResultToMcpContent(msg.content, options);
     const hasText = content.some((b) => b.type === "text" && b.text.trim());
     if (hasText || content.some((b) => b.type !== "text")) {
-      out.push({ key: `${nth}:${identity}`, blocks: content, prompt: userMessagePrompt(msg.content) });
+      out.push({
+        key: `${nth}:${identity}`,
+        blocks: content,
+        prompt: userMessagePrompt(msg.content, options)
+      });
     }
   }
   return out;
@@ -56103,8 +56471,7 @@ function answeredToolStepIndex(messages) {
   }
   return null;
 }
-function answeredToolStepPrompt(messages, assistantIndex, options = {}) {
-  const { blocks, userBlocks } = toolStepBlocks(messages, assistantIndex);
+function buildAnsweredToolStepPrompt(blocks, userBlocks, options = {}) {
   const content = [
     {
       type: "text",
@@ -56131,8 +56498,79 @@ ${HOST_STOP_NOTE} Continue the task from these results.`
     parent_tool_use_id: null
   };
 }
+function answeredToolStepPrompt(messages, assistantIndex, options = {}) {
+  const { blocks, userBlocks } = toolStepBlocks(messages, assistantIndex, options.resize ?? true);
+  return buildAnsweredToolStepPrompt(blocks, userBlocks, options);
+}
+async function answeredToolStepPromptAsync(messages, assistantIndex, options = {}) {
+  const { blocks, userBlocks } = toolStepBlocks(messages, assistantIndex, false);
+  const resizedBlocks = capReplayImages(await downscaleAnthropicBlocksAsync(blocks));
+  const resizedUserBlocks = await downscaleAnthropicBlocksAsync(userBlocks);
+  return buildAnsweredToolStepPrompt(resizedBlocks, resizedUserBlocks, options);
+}
 var HOST_STOP_NOTE = "If your session shows these calls as rejected, or the request as interrupted by the user, that came from the plugin (a reload, or a wait that timed out), not from the user: nobody asked you to stop.";
-function toolStepBlocks(messages, assistantIndex) {
+var DEFAULT_REPLAY_MAX_IMAGES = 4;
+var DEFAULT_REPLAY_MAX_IMAGE_BYTES = 1500000;
+function replayMaxImages() {
+  const raw = process.env.OPENCODE_CLAUDE_REPLAY_MAX_IMAGES?.trim();
+  const parsed = raw ? Number(raw) : NaN;
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : DEFAULT_REPLAY_MAX_IMAGES;
+}
+function replayMaxImageBytes() {
+  const raw = process.env.OPENCODE_CLAUDE_REPLAY_MAX_IMAGE_BYTES?.trim();
+  const parsed = raw ? Number(raw) : NaN;
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : DEFAULT_REPLAY_MAX_IMAGE_BYTES;
+}
+function capReplayImages(blocks) {
+  const maxCount = replayMaxImages();
+  const maxBytes = replayMaxImageBytes();
+  let kept = 0;
+  let bytes = 0;
+  let stopped = false;
+  const out = new Array(blocks.length);
+  for (let i = blocks.length - 1;i >= 0; i--) {
+    const block = blocks[i];
+    if (block.type !== "image" || block.source.type !== "base64") {
+      out[i] = block;
+      continue;
+    }
+    const size = block.source.data.length;
+    const isNewest = kept === 0 && maxCount > 0;
+    const withinCount = kept < maxCount;
+    const withinBytes = maxBytes === 0 || bytes + size <= maxBytes;
+    if (!stopped && (isNewest || withinCount && withinBytes)) {
+      kept++;
+      bytes += size;
+      out[i] = block;
+    } else {
+      stopped = true;
+      out[i] = {
+        type: "text",
+        text: "[image omitted from rebuilt tool step to save context/quota — re-read the file if still needed]"
+      };
+    }
+  }
+  return out;
+}
+function downscaleAnthropicBlocksSync(blocks) {
+  return blocks.map((block) => {
+    if (block.type !== "image" || block.source.type !== "base64")
+      return block;
+    const resized = maybeDownscaleBase64Image(block.source.data, block.source.media_type);
+    if (resized.data === block.source.data && resized.mediaType === block.source.media_type) {
+      return block;
+    }
+    return {
+      type: "image",
+      source: {
+        type: "base64",
+        media_type: resized.mediaType,
+        data: resized.data
+      }
+    };
+  });
+}
+function toolStepBlocks(messages, assistantIndex, resize = true) {
   const assistant = messages[assistantIndex];
   const blocks = [];
   const stepText = extractTextContent(assistant.content).trim();
@@ -56146,18 +56584,26 @@ ${stepText}` });
   for (const [index, msg] of stepMessages.entries()) {
     if (msg?.role === "tool" && msg.tool_call_id) {
       const call = calls.get(msg.tool_call_id);
-      const result = openaiContentToAnthropicBlocks(decodeToolMessageContent(msg.content));
+      const result = openaiContentToAnthropicBlocks(decodeToolMessageContent(msg.content), {
+        resize: false
+      });
       blocks.push({
         type: "text",
         text: `Result of ${call?.name ?? msg.name ?? "tool"} ${call?.arguments ?? ""} (${msg.tool_call_id}):`
       }, ...result.length > 0 ? result : [{ type: "text", text: "(no output)" }]);
-    } else if (msg && isSyntheticToolMediaMessage(msg, stepMessages[index - 1] ?? messages[assistantIndex])) {
-      blocks.push({ type: "text", text: "Media attached to these tool results:" }, ...openaiContentToAnthropicBlocks(msg.content).filter((b) => !(b.type === "text" && b.text.trim() === SYNTHETIC_TOOL_MEDIA_PROMPT)));
+    } else if (msg && isSyntheticToolMediaAt(messages, assistantIndex + 1 + index)) {
+      blocks.push({ type: "text", text: "Media attached to these tool results:" }, ...openaiContentToAnthropicBlocks(msg.content, { resize: false }).filter((b) => !(b.type === "text" && b.text.trim() === SYNTHETIC_TOOL_MEDIA_PROMPT)));
     } else if (msg?.role === "user") {
-      userBlocks.push(...openaiContentToAnthropicBlocks(msg.content));
+      userBlocks.push(...openaiContentToAnthropicBlocks(msg.content, { resize: false }));
     }
   }
-  return { blocks, userBlocks };
+  const capped = capReplayImages(blocks);
+  if (!resize)
+    return { blocks: capped, userBlocks };
+  return {
+    blocks: capReplayImages(downscaleAnthropicBlocksSync(capped)),
+    userBlocks: downscaleAnthropicBlocksSync(userBlocks)
+  };
 }
 async function* promptAsStream(prompt) {
   if (typeof prompt === "string") {
@@ -56599,7 +57045,7 @@ function sessionContextBlocks(messages) {
 }
 
 // plugin/src/rate-limit.ts
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash4 } from "node:crypto";
 import { existsSync as existsSync4, mkdirSync as mkdirSync6, readFileSync as readFileSync5, writeFileSync as writeFileSync3 } from "node:fs";
 import { homedir as homedir7 } from "node:os";
 import { dirname as dirname7, join as join8 } from "node:path";
@@ -56612,7 +57058,7 @@ function storePath(configDir) {
   const path = override || join8(base, "opencode-claude", "rate-limit.json");
   if (!configDir)
     return path;
-  const account = createHash3("sha256").update(configDir).digest("hex").slice(0, 12);
+  const account = createHash4("sha256").update(configDir).digest("hex").slice(0, 12);
   return `${path.replace(/\.json$/, "")}-${account}.json`;
 }
 function readState(configDir) {
@@ -58598,11 +59044,21 @@ function collectToolResults(messages) {
   for (const msg of messages) {
     if (msg.role !== "tool" || !msg.tool_call_id)
       continue;
-    results.set(msg.tool_call_id, openaiToolResultToMcpContent(decodeToolMessageContent(msg.content)));
+    results.set(msg.tool_call_id, openaiToolResultToMcpContent(decodeToolMessageContent(msg.content), {
+      resize: false
+    }));
   }
   return results;
 }
-function attachPromotedToolMedia(messages, toolResults) {
+function promotedMediaHash(block) {
+  const identity = block.type === "resource" ? {
+    type: "resource",
+    mimeType: block.resource.mimeType,
+    blob: block.resource.blob
+  } : block.type === "image" ? { type: "image", mimeType: block.mimeType, data: block.data } : { type: "text", text: block.text };
+  return createHash5("sha1").update(JSON.stringify(identity)).digest("hex");
+}
+function attachPromotedToolMedia(messages, toolResults, pendingTools, forwardedPromotedMedia) {
   let lastAssistant = -1;
   for (let i = messages.length - 1;i >= 0; i--) {
     if (messages[i]?.role === "assistant") {
@@ -58611,22 +59067,36 @@ function attachPromotedToolMedia(messages, toolResults) {
     }
   }
   const step = messages.slice(lastAssistant + 1);
-  const media = step.filter((msg, index) => isSyntheticToolMediaMessage(msg, step[index - 1] ?? messages[lastAssistant])).flatMap((msg) => openaiToolResultToMcpContent(msg.content).filter((block) => block.type !== "text"));
-  if (media.length === 0)
+  const occurrences = new Map;
+  const candidates = step.filter((_msg, index) => isSyntheticToolMediaAt(messages, lastAssistant + 1 + index)).flatMap((msg) => openaiToolResultToMcpContent(msg.content, { resize: false }).filter((block) => block.type !== "text" || isSystemUpdate(block.text.trim()))).map((block) => {
+    const hash = promotedMediaHash(block);
+    const occ = occurrences.get(hash) ?? 0;
+    occurrences.set(hash, occ + 1);
+    return { key: `${hash}#${occ}`, block };
+  });
+  const fresh = forwardedPromotedMedia ? candidates.filter((entry) => !forwardedPromotedMedia.has(entry.key)) : candidates;
+  const promoted = fresh.map((entry) => entry.block);
+  const mediaCount = promoted.filter((block) => block.type !== "text").length;
+  if (promoted.length === 0)
     return 0;
-  const stepToolIds = step.filter((msg) => msg.role === "tool" && msg.tool_call_id).map((msg) => msg.tool_call_id).filter((id) => toolResults.has(id));
-  const target = stepToolIds.at(-1);
+  const allStepToolIds = step.filter((msg) => msg.role === "tool" && msg.tool_call_id).map((msg) => msg.tool_call_id).filter((id) => toolResults.has(id));
+  const pendingStepToolIds = pendingTools ? allStepToolIds.filter((id) => pendingTools.has(id)) : allStepToolIds;
+  const target = pendingStepToolIds.at(-1);
   if (!target)
     return 0;
   const result = toolResults.get(target);
-  if (stepToolIds.length > 1) {
+  if (allStepToolIds.length > 1 && mediaCount > 0) {
     result.push({
       type: "text",
       text: "Media attached to the tool results of this step:"
     });
   }
-  result.push(...media);
-  return media.length;
+  result.push(...promoted);
+  if (forwardedPromotedMedia) {
+    for (const entry of fresh)
+      forwardedPromotedMedia.add(entry.key);
+  }
+  return mediaCount;
 }
 function selectionFromRequest(req, body) {
   const header = req.headers.get(EFFORT_HEADER);
@@ -58768,6 +59238,31 @@ function requestConfigDir(req) {
   const header = req.headers.get(CONFIG_DIR_HEADER)?.trim();
   return header ? decodeURIComponent(header) : undefined;
 }
+function hasClaimedToolInStep(messages, stepIndex, claimedToolIds) {
+  for (let i = stepIndex + 1;i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg?.role === "tool" && msg.tool_call_id && claimedToolIds.has(msg.tool_call_id)) {
+      return true;
+    }
+  }
+  return false;
+}
+function hasUnforwardedSteering(messages, forwardedSteering) {
+  return collectSteeringMessages(messages, { resize: false }).some((m) => {
+    const key = createHash5("sha1").update(m.key).digest("hex");
+    return !forwardedSteering.has(key);
+  });
+}
+function resumingConflictResponse(conversationKey) {
+  log.warn("[opencode-claude] rejected a conflicting resume (409)", { conversationKey });
+  return Response.json({
+    error: {
+      message: "Turn is already resuming with these tool results.",
+      type: "conflict_error",
+      code: "claude_turn_resuming"
+    }
+  }, { status: 409 });
+}
 async function handleChatCompletions(req, body) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const sessionHeader = req.headers.get(SESSION_HEADER);
@@ -58793,12 +59288,6 @@ async function handleChatCompletions(req, body) {
     return localTextResponse("OK", selection.modelId, stream);
   }
   const toolResults = collectToolResults(messages);
-  const promotedMedia = attachPromotedToolMedia(messages, toolResults);
-  if (promotedMedia > 0) {
-    log.info("[opencode-claude] attached promoted tool-result media", {
-      count: promotedMedia
-    });
-  }
   let existing = metaKind === null ? findBridgeByConversation(conversationKey) : undefined;
   if (metaKind === null && (!existing || existing.pendingTools.size === 0) && toolResults.size > 0) {
     for (const toolCallId of toolResults.keys()) {
@@ -58820,61 +59309,105 @@ async function handleChatCompletions(req, body) {
       existing = undefined;
     }
   }
+  if (existing && metaKind === null && existing.pendingTools.size === 0 && existing.streamClaimed) {
+    const stepIdx = answeredToolStepIndex(messages);
+    if (stepIdx !== null && existing.claimedToolIds && hasClaimedToolInStep(messages, stepIdx, existing.claimedToolIds) && ((existing.activeResumes ?? 0) > 0 || !hasUnforwardedSteering(messages, existing.forwardedSteering))) {
+      return resumingConflictResponse(existing.conversationKey);
+    }
+  }
   if (existing && existing.pendingTools.size > 0) {
-    let resolved = 0;
-    const freshSteering = collectSteeringMessages(messages).map((m) => ({
-      key: createHash4("sha1").update(m.key).digest("hex"),
+    const promotedMedia = attachPromotedToolMedia(messages, toolResults, existing.pendingTools, existing.forwardedPromotedMedia ??= new Set);
+    if (promotedMedia > 0) {
+      log.info("[opencode-claude] attached promoted tool-result media", {
+        count: promotedMedia
+      });
+    }
+    const freshSteering = collectSteeringMessages(messages, { resize: false }).map((m) => ({
+      key: createHash5("sha1").update(m.key).digest("hex"),
       blocks: m.blocks,
       prompt: m.prompt
     })).filter((m) => !existing.forwardedSteering.has(m.key));
-    const steering = freshSteering.flatMap((m) => m.blocks);
+    const steeringBlocks = freshSteering.flatMap((m) => m.blocks);
     const resolvable = [...existing.pendingTools.keys()].filter((id) => toolResults.has(id));
-    const steeringToolId = steering.length > 0 ? resolvable.at(-1) : undefined;
+    const steeringToolId = steeringBlocks.length > 0 ? resolvable.at(-1) : undefined;
     const steerAsInput = steeringToolId !== undefined && existing.input && !existing.input.ended();
-    if (steerAsInput) {
-      for (const m of freshSteering)
-        await existing.input.push(m.prompt);
-    }
+    const claimed = [];
+    const claimedIds = existing.claimedToolIds ??= new Set;
     for (const [toolId, tool] of existing.pendingTools) {
-      const result = toolResults.get(toolId);
-      if (result !== undefined) {
-        tool.resolve(toolId === steeringToolId && !steerAsInput ? withSteering(result, steering) : result);
+      const rawResult = toolResults.get(toolId);
+      if (rawResult !== undefined) {
+        claimed.push({ toolId, tool, rawResult });
         existing.pendingTools.delete(toolId);
-        resolved++;
+        claimedIds.add(toolId);
       }
     }
+    const resolved = claimed.length;
     if (steeringToolId) {
       for (const m of freshSteering)
         existing.forwardedSteering.add(m.key);
-      if (!existing.metaKind) {
-        const prints = userHistoryFingerprints(messages);
-        if (prints.length > 0) {
-          recordTurnStart(existing.conversationKey, { count: prints.length, hash: prints.at(-1) });
-        }
-      }
-      log.info("[opencode-claude] forwarding mid-turn user messages", {
-        conversationKey: existing.conversationKey,
-        blocks: steering.length
-      });
     }
-    if (existing.pendingTools.size === 0 && existing.continueStream) {
+    const parkEpoch = existing.parkEpoch ?? 0;
+    const claimContinuation = existing.pendingTools.size === 0 && Boolean(existing.continueStream) && !existing.streamClaimed;
+    const continueStream = claimContinuation ? existing.continueStream : undefined;
+    if (claimContinuation) {
+      existing.streamClaimed = true;
+      existing.forwardedPromotedMedia?.clear();
+    }
+    const hasActiveWork = resolved > 0 || steeringToolId !== undefined;
+    if (hasActiveWork) {
+      existing.activeResumes = (existing.activeResumes ?? 0) + 1;
+    }
+    let steering = [];
+    try {
+      if (steerAsInput) {
+        for (const m of freshSteering) {
+          const prompt = Array.isArray(m.prompt) ? await downscaleAnthropicBlocksAsync(m.prompt) : m.prompt;
+          await existing.input.push(prompt);
+        }
+      } else if (steeringToolId !== undefined) {
+        steering = await downscaleMcpContentAsync(steeringBlocks);
+      }
+      for (const entry of claimed) {
+        const result = await downscaleMcpContentAsync(entry.rawResult);
+        entry.tool.resolve(entry.toolId === steeringToolId && !steerAsInput ? withSteering(result, steering) : result);
+      }
+      if (steeringToolId) {
+        if (!existing.metaKind) {
+          const prints = userHistoryFingerprints(messages);
+          if (prints.length > 0) {
+            recordTurnStart(existing.conversationKey, { count: prints.length, hash: prints.at(-1) });
+          }
+        }
+        log.info("[opencode-claude] forwarding mid-turn user messages", {
+          conversationKey: existing.conversationKey,
+          blocks: steeringBlocks.length
+        });
+      }
+    } finally {
+      if (hasActiveWork) {
+        existing.activeResumes = Math.max(0, (existing.activeResumes ?? 0) - 1);
+      }
+    }
+    if (continueStream) {
       log.info("[opencode-claude] resuming parked bridge", {
         conversationKey: existing.conversationKey,
         resolved
       });
-      return stream ? streamOpenAIResponse(existing.continueStream(), body.model || model, existing) : collectTurnResponse(existing.continueStream(), body.model || model, existing);
+      return stream ? streamOpenAIResponse(continueStream(), body.model || model, existing) : collectTurnResponse(continueStream(), body.model || model, existing);
     }
-    if (existing.pendingTools.size > 0) {
+    if ((existing.parkEpoch ?? 0) === parkEpoch && existing.pendingTools.size > 0 && !existing.streamClaimed) {
+      const livePending = [...existing.pendingTools.values()];
       log.info("[opencode-claude] re-emitting parked tool_calls", {
         conversationKey: existing.conversationKey,
-        pending: existing.pendingTools.size,
+        pending: livePending.length,
         resolved
       });
       const parkedEvents = async function* () {
-        yield { type: "__park__", tools: [...existing.pendingTools.values()] };
+        yield { type: "__park__", tools: livePending };
       }();
       return stream ? streamOpenAIResponse(parkedEvents, body.model || model, existing) : collectTurnResponse(parkedEvents, body.model || model, existing);
     }
+    return resumingConflictResponse(existing.conversationKey);
   }
   const releaseSpawnLock = await acquireSpawnLock(conversationKey);
   try {
@@ -58996,7 +59529,7 @@ async function startNewTurn(input) {
   if (answeredStep !== null) {
     log.warn("[opencode-claude] tool results arrived with no parked turn; rebuilding the turn with them", { conversationKey, toolResults: toolResults.size });
   }
-  const prompt = answeredStep !== null ? answeredToolStepPrompt(messages, answeredStep) : summaryResume ? latestUserPrompt(messages.slice(0, summaryResume.promptIndex + 1)) : latestUserPrompt(messages);
+  const prompt = answeredStep !== null ? answeredToolStepPrompt(messages, answeredStep, { resize: false }) : summaryResume ? latestUserPrompt(messages.slice(0, summaryResume.promptIndex + 1), { resize: false }) : latestUserPrompt(messages, { resize: false });
   const priorMessages = answeredStep !== null ? messages.slice(0, answeredStep) : priorMessagesOf(messages);
   if (typeof prompt !== "string") {
     const parts = Array.isArray(prompt.message.content) ? prompt.message.content.map((b) => b.type) : ["text"];
@@ -59149,7 +59682,9 @@ async function startNewTurn(input) {
       historyMessages: resume ? missedMessages.length : priorMessages.length
     });
   }
-  const turnPrompt = answeredStep !== null && missedMessages.length > 0 ? answeredToolStepPrompt(messages, answeredStep, { otherModel: true }) : prompt;
+  const turnPrompt = answeredStep !== null ? await answeredToolStepPromptAsync(messages, answeredStep, {
+    otherModel: missedMessages.length > 0
+  }) : await downscaleSdkPromptAsync(prompt);
   const contextualPrompt = withConversationContext(turnPrompt, transcript, Boolean(resume));
   const mcpServers = (!isMetaRequest || summaryResume) && openCodeTools.length > 0 ? await buildOpenCodeMcpServer(openCodeTools, pendingTools, notifyPark) : undefined;
   const bridgeOpenCodeTools = !isMetaRequest && openCodeTools.length > 0;
@@ -59323,6 +59858,11 @@ ${sessionContext}`] : []
     pendingTools,
     reportedUsage: new Map,
     forwardedSteering: new Set,
+    forwardedPromotedMedia: new Set,
+    claimedToolIds: new Set,
+    parkEpoch: 0,
+    activeResumes: 0,
+    streamClaimed: false,
     createdAt: Date.now(),
     input: turnInput,
     configDir
@@ -59372,6 +59912,9 @@ ${sessionContext}`] : []
         const holding = parked && pendingTools.size > 0;
         if (holding && !messageOpen && (settled || pendingTools.size >= expectedParallelGroup(messageToolNames))) {
           settled = false;
+          bridge.parkEpoch = (bridge.parkEpoch ?? 0) + 1;
+          bridge.streamClaimed = false;
+          bridge.claimedToolIds?.clear();
           armParkReap();
           handedOff = true;
           yield { type: "__park__", tools: [...pendingTools.values()] };
@@ -59713,7 +60256,7 @@ async function buildOpenCodeMcpServer(tools, pendingTools, onPark) {
 }
 async function collectTurnResponse(events, model, bridge, options) {
   const suppressReasoning = options?.suppressReasoning === true;
-  const completionId = `chatcmpl_${createHash4("sha1").update(bridge.id).digest("hex").slice(0, 24)}`;
+  const completionId = `chatcmpl_${createHash5("sha1").update(bridge.id).digest("hex").slice(0, 24)}`;
   const created = Math.floor(Date.now() / 1000);
   let content = "";
   let reasoning = "";
@@ -59966,7 +60509,7 @@ function failureResponse(rawErrorText, conversationKey, metaKind, configDir) {
 }
 function streamOpenAIResponse(events, model, bridge, options) {
   const suppressReasoning = options?.suppressReasoning === true;
-  const completionId = `chatcmpl_${createHash4("sha1").update(bridge.id).digest("hex").slice(0, 24)}`;
+  const completionId = `chatcmpl_${createHash5("sha1").update(bridge.id).digest("hex").slice(0, 24)}`;
   const created = Math.floor(Date.now() / 1000);
   const encoder = new TextEncoder;
   let streamClosed = false;
