@@ -1,7 +1,7 @@
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolveClaudeCli } from "../../plugin/src/executable-path.ts";
-import { enabledAccounts, newAccountId, readAccounts, updateAccounts, type Account } from "../../shared/accounts.ts";
+import { enabledAccounts, newAccountId, readAccounts, updateAccounts, warmUpEnabled, type Account } from "../../shared/accounts.ts";
 import { readCredential } from "../../shared/creds.ts";
 import { accountsFile, isInsidePoolAccounts, normalizeDir, poolDataDir, sameDir } from "../../shared/paths.ts";
 import { isAvailable, route } from "../../shared/router.ts";
@@ -78,6 +78,7 @@ export function accountRoutes(deps: {
         status: 200,
         body: {
           cliFound: found,
+          warmUp: warmUpEnabled(file),
           recoveredBackup: existsSync(`${accountsFile(dataDir)}.bak`),
           accounts: [...file.accounts].sort((a, b) => a.order - b.order).map((a) => ({
             ...a,
@@ -144,6 +145,14 @@ export function accountRoutes(deps: {
         }
       }
       return { status: 200, body: { added, skipped } };
+    },
+
+    "PUT /api/settings": (r) => {
+      const body = bodyObject(r);
+      if (!body) return NOT_OBJECT;
+      const { warmUp } = body;
+      if (typeof warmUp !== "boolean") return bad("warmUp must be true or false");
+      return { status: 200, body: { warmUp: warmUpEnabled(updateAccounts((f) => { f.warmUp = warmUp; }, dataDir)) } };
     },
 
     "PATCH /api/accounts/:id": (r) => {

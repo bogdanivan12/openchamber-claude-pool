@@ -17,7 +17,7 @@ export type Notice = {
   /** Runs when the user dismisses the banner. */
   onDismiss?: () => void;
 };
-export type ListData = { accounts: AccountView[]; recoveredBackup: boolean; cliFound: boolean };
+export type ListData = { accounts: AccountView[]; recoveredBackup: boolean; cliFound: boolean; warmUp: boolean };
 export type AwaitingCode = Extract<LoginView, { state: "awaiting-code" }>;
 
 /** Which full-page screen is showing. The list is the default. */

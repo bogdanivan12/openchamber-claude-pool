@@ -62,6 +62,10 @@
       .usage .oc-sdk-progress-fill:not([data-tone]) { background: color-mix(in srgb, var(--cp-fg) 55%, transparent); }
 
 
+      /* Pool-wide setting: no surface of its own, so it reads as quieter than the accounts; aligned with their padding. */
+      .setting { display: flex; flex-direction: column; gap: 4px; padding: 0 14px; }
+      .setting .hint { line-height: 1.5; max-width: 60ch; }
+
       /* Skeleton in the shape of the list */
       .sk { display: block; border-radius: 6px; background: color-mix(in srgb, var(--cp-fg) 8%, transparent); }
       .sk-title { width: 40%; height: 18px; }
