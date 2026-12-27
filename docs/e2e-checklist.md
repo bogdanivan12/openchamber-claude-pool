@@ -26,6 +26,7 @@ Prep: OpenChamber running; Settings → Extensions → Add, the absolute path of
 - [ ] **A18** Remove a pool-created account WITHOUT ticking the box: it leaves the list, its folder is still in `~/.claude-pool/accounts/`. Pass ☐ Fail ☐
 - [ ] **A19** Remove a pool-created account WITH "Also sign out and delete this account's folder": the folder in `~/.claude-pool/accounts/` is gone. Pass ☐ Fail ☐
 - [ ] **A20** Backup banner (optional): quit OpenChamber, write invalid JSON into `~/.claude-pool/accounts.json`, reopen the panel. The "accounts.json was unreadable" banner appears, `accounts.json.bak` exists, and Dismiss removes the banner. Restore your accounts afterwards. Pass ☐ Fail ☐ Skipped ☐
+- [ ] **A21** "Start 5-hour windows early" (under the account list) is on by default, can be turned off, and stays off after Refresh. Turn it on again for C7. Pass ☐ Fail ☐
 
 ## B. Providers and usage
 
@@ -43,6 +44,8 @@ Prep: OpenChamber running; Settings → Extensions → Add, the absolute path of
 - [ ] **C4** Switch that account back on. Pass ☐ Fail ☐
 - [ ] **C5** (Only if you can) With every account at its limit, a `Claude Pool` turn is refused with a 429 that names the earliest reset, not a hang. Pass ☐ Fail ☐ Skipped ☐
 - [ ] **C6** Leave the panel closed for over 2 minutes, then start a new `Claude Pool` chat: it answers without a noticeable extra wait, and opening the panel right after shows usage updated at that moment. Pass ☐ Fail ☐
+- [ ] **C7** With an account that shows no 5-hour reset time, send a `Claude Pool` message: within about 10 s, after Refresh, that account shows a 5-hour reset about 5 h away. Pass ☐ Fail ☐ Skipped ☐
+- [ ] **C8** "Next for new chats" is the available account with the highest weekly % left per hour to its weekly reset (if others are within 10% of it, the one of them whose 5-hour window resets sooner, then the one with more 5-hour room). Pass ☐ Fail ☐
 
 ## D. Service and processes
 
@@ -53,7 +56,7 @@ Prep: OpenChamber running; Settings → Extensions → Add, the absolute path of
 
 Same items as above, with these changes: credentials are read from `<folder>\.credentials.json` (there is no Keychain), account folders are in `%USERPROFILE%\.claude-pool\accounts\`, the process check is Task Manager or `tasklist | findstr node`, and the session file search is `dir /s /b %USERPROFILE%\.claude*\<session id>.jsonl`.
 
-- [ ] **E1** A1 to A19, B1 to B4, C1 to C3, D1 and D2 pass on Windows. Pass ☐ Fail ☐ Not run ☐ (list failures below)
+- [ ] **E1** A1 to A19, A21, B1 to B4, C1 to C3, C7, C8, D1 and D2 pass on Windows. Pass ☐ Fail ☐ Not run ☐ (list failures below)
 
 ## Results
 
@@ -61,9 +64,9 @@ Same items as above, with these changes: credentials are read from `<folder>\.cr
 | --- | --- | --- |
 | A1–A5 | | |
 | A6–A12 | | |
-| A13–A20 | | |
+| A13–A21 | | |
 | B1–B5 | | |
-| C1–C5 | | |
+| C1–C8 | | |
 | D1–D2 | | |
 | E1 (Windows) | | |
 

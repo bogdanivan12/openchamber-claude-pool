@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- New order for picking an account (new chats and moves): the one whose weekly allowance is expiring fastest (share left divided by the hours until the weekly reset), because what is unused at the reset is lost. Accounts within 10% of each other are settled by the sooner 5-hour reset (within 10 minutes counts as the same), then more 5-hour room, then the list order. Before, the account with the most room left was picked.
+- Start 5-hour windows early (on by default): while a `Claude Pool` request runs, every other available account with no 5-hour window running gets one tiny Haiku message (under 1,000 tokens), so its window resets sooner. It adds no weekly allowance, is never sent on a timer and never from the per-account providers. Switch it off under the account list, or set `warmUp` to `false` in `accounts.json`. These automatic messages make using several accounts easier to notice.
+- FAQ and README updated to match.
+- Restart OpenChamber to load the updated plugin.
+
 ## 0.5.0
 
 - Opus 5.6 and Sonnet 5.6 are in the model catalog. They show up as soon as the CLI reports them; before that (first start, signed out) they are in the built-in fallback list, with their full 1M window. Restart OpenChamber to load the updated plugin.
