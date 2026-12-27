@@ -1,4 +1,4 @@
-import { enabledAccounts, readAccounts, type Account } from "../../shared/accounts.ts";
+import { enabledAccounts, findByConfigDir, readAccounts, warmUpEnabled, type Account } from "../../shared/accounts.ts";
 import { defaultConfigDir, isDefaultConfigDir, poolDataDir } from "../../shared/paths.ts";
 import { route } from "../../shared/router.ts";
 import { bindConversation, markLimited, readState, touchConversation, updateState, type PoolState } from "../../shared/state.ts";
@@ -19,6 +19,13 @@ export type UsageFreshener = (accounts: Account[], dataDir: string, newConversat
 let usageFreshener: UsageFreshener | null = null;
 export function setUsageFreshener(fn: UsageFreshener | null): void {
   usageFreshener = fn;
+}
+
+/** Starts the 5-hour window of idle accounts; must return at once. `servingId` is the account that runs this request. */
+export type WarmUp = (accounts: Account[], dataDir: string, servingId: string | undefined) => void;
+let warmUp: WarmUp | null = null;
+export function setWarmUp(fn: WarmUp | null): void {
+  warmUp = fn;
 }
 
 /** The default dir runs without CLAUDE_CONFIG_DIR, so it keeps its own Keychain item. */
@@ -149,12 +156,20 @@ export async function handlePoolChat(req: Request, body: any, handle: ChatHandle
   }
   if (enabled.length === 0) return badAccount("pool");
 
+  const warmOthers = (servingId: string | undefined) => {
+    if (!warmUp || !warmUpEnabled(file)) return;
+    try { warmUp(enabled, dataDir, servingId); } catch (err) {
+      log.warn("[claude-pool] warm-up failed", err instanceof Error ? err.message : err);
+    }
+  };
+
   const sessionKey = req.headers.get(SESSION_HEADER) ?? undefined;
 
   // A turn parked on tool results continues on the account that started it.
   const parked = sessionKey ? findBridgeByConversation(sessionKey) : undefined;
   if (parked) {
     touch(dataDir, sessionKey, Date.now());
+    warmOthers(findByConfigDir(file, parked.configDir)?.id);
     return trackActivity(await handle(withAccountDir(req, parked.configDir ?? defaultConfigDir()), body), dataDir, sessionKey);
   }
 
@@ -190,6 +205,7 @@ export async function handlePoolChat(req: Request, body: any, handle: ChatHandle
       return exhausted(enabled, state);
     }
     const account = choice.account;
+    if (tried.size === 0) warmOthers(account.id);
 
     if (sessionKey && primary) {
       if (previous && previous.id !== account.id && migrationHook) {

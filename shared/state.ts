@@ -13,6 +13,8 @@ const accountSchema = z.looseObject({
   needsLogin: z.boolean(),
   /** Anthropic rate-limited usage reads for this account until then; shared by the service and the plugin. */
   usageCooldownUntil: z.number().optional(),
+  /** No warm-up message to this account before then; claimed under the lock so requests do not send it twice. */
+  warmUpNextAt: z.number().optional(),
 });
 const stateSchema = z.looseObject({
   version: z.literal(1),

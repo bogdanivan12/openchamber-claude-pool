@@ -39,7 +39,8 @@ for (const file of files) {
     // Suites run as plain OpenCode, whatever terminal started them;
     // host-regression covers OpenChamber. Usage refresh before routing is
     // off so no suite reads real logins; pool-usage-refresh turns it on itself.
-    env: { ...process.env, OPENCHAMBER_RUNTIME: "", CLAUDE_POOL_USAGE_REFRESH: "off" },
+    // Warm-up is off so no suite sends a message from a real account.
+    env: { ...process.env, OPENCHAMBER_RUNTIME: "", CLAUDE_POOL_USAGE_REFRESH: "off", CLAUDE_POOL_WARM_UP: "off" },
   });
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),

@@ -48,7 +48,7 @@ export function cliInvocation(binaryPath: string, args: string[]): [string, stri
 export function runCliProbe(
   command: string,
   args: string[],
-  options: { env?: ProbeEnv; timeoutMs: number },
+  options: { env?: ProbeEnv; cwd?: string; timeoutMs: number },
 ): Promise<CliProbeResult> {
   return new Promise((resolve) => {
     let stdout = "";
@@ -71,6 +71,7 @@ export function runCliProbe(
       const [file, argv] = cliInvocation(command, args);
       child = spawn(file, argv, {
         env: options.env as NodeJS.ProcessEnv | undefined,
+        cwd: options.cwd,
         windowsHide: true,
         stdio: ["ignore", "pipe", "ignore"],
       });

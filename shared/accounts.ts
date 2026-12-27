@@ -24,6 +24,8 @@ const fileSchema = z.object({
   version: z.literal(1),
   accounts: z.array(accountSchema),
   threshold: z.number().optional(),
+  /** Start idle accounts' 5-hour windows early. Absent = on. */
+  warmUp: z.boolean().optional(),
 });
 
 export type Account = z.infer<typeof accountSchema>;
@@ -146,6 +148,8 @@ export function newAccountId(taken: Iterable<string>): string {
     if (!used.has(id)) return id;
   }
 }
+
+export const warmUpEnabled = (file: AccountsFile): boolean => file.warmUp !== false;
 
 export const enabledAccounts = (file: AccountsFile): Account[] =>
   file.accounts.filter((a) => a.enabled).sort((a, b) => a.order - b.order);
