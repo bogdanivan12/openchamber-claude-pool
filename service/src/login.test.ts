@@ -300,6 +300,17 @@ describe("login fix round 1", () => {
     expect(readState(dataDir).accounts.bbbbbb.needsLogin).toBe(false);
   });
 
+  it("existing account: signing in again drops the warm-up claim, as the login may be another Claude account", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "pool-login-"));
+    updateAccounts((f) => f.accounts.push({ id: "bbbbbb", label: "b", configDir: join(dataDir, "accounts", "bbbbbb"), order: 0, enabled: true }), dataDir);
+    updateState((s) => { setNeedsLogin(s, "bbbbbb", true); s.accounts.bbbbbb.warmUpNextAt = Date.now() + 3600_000; }, dataDir);
+    const { relay } = fakeRelay("ok");
+    const routes = loginRoutes({ dataDir, relay, authStatus: async () => ({ loggedIn: true, email: "b@x.test", plan: "pro" }) });
+    await call(routes, "POST /api/login/start", { accountId: "bbbbbb" });
+    await call(routes, "POST /api/login/code", { code: "c" });
+    expect(readState(dataDir).accounts.bbbbbb.warmUpNextAt).toBeUndefined();
+  });
+
   it("emailChanged is reported on re-sign-in with another known email, and the account is updated", async () => {
     const { dataDir, routes } = harness({ auth: { loggedIn: true, email: "new@x.test", plan: "max" } });
     addAccount(dataDir, "bbbbbb", "b", "old@x.test");

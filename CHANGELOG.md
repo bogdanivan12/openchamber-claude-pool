@@ -4,6 +4,9 @@
 
 - New order for picking an account (new chats and moves): the one whose weekly allowance is expiring fastest (share left divided by the hours until the weekly reset), because what is unused at the reset is lost. Accounts within 10% of each other are settled by the sooner 5-hour reset (within 10 minutes counts as the same), then more 5-hour room, then the list order. Before, the account with the most room left was picked.
 - Start 5-hour windows early (on by default): while a `Claude Pool` request runs, every other available account with no 5-hour window running gets one tiny Haiku message (under 1,000 tokens), so its window resets sooner. It adds no weekly allowance, is never sent on a timer and never from the per-account providers. Switch it off under the account list, or set `warmUp` to `false` in `accounts.json`. These automatic messages make using several accounts easier to notice.
+- A chat that has to move (its account is full, limited, signed out or out of the pool) is now routed on fresh usage of every account, like a new chat.
+- Signing in again clears the account's warm-up wait, and warm-up skips logins that normal turns refuse (API key, Bedrock, Vertex).
+- Settings in `accounts.json` that this version does not know are now kept when it writes the file. Versions up to 0.5.0 drop the `warmUp` setting when they write it, so check the switch after using an older version.
 - FAQ and README updated to match.
 - Restart OpenChamber to load the updated plugin.
 

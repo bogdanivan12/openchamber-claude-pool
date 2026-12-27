@@ -4,10 +4,12 @@
  * running window gets one tiny message. Triggered by requests only; nothing runs on a timer.
  */
 import { tmpdir } from "node:os";
-import type { Account } from "../../shared/accounts.ts";
+import { readAccounts, type Account } from "../../shared/accounts.ts";
+import { isDefaultConfigDir } from "../../shared/paths.ts";
 import { isAvailable } from "../../shared/router.ts";
 import { accountState, fractionToPercent, markLimited, readState, recordWindow, updateState, type PoolState, type WindowName } from "../../shared/state.ts";
 import { envForDir } from "./auth-env.js";
+import { checkSubscriptionAuth } from "./detect.js";
 import { resolveClaudeCli, runCliProbe } from "./executable-path.js";
 import { log } from "./log.js";
 import { setWarmUp, type WarmUp } from "./pool-proxy.js";
@@ -69,13 +71,18 @@ export function accountsToWarm(accounts: Account[], state: PoolState, now: numbe
   });
 }
 
-async function runClaude(configDir: string): Promise<string | null> {
-  const env = envForDir(configDir);
-  const bin = await resolveClaudeCli(env);
-  if (!bin) return null;
-  // A neutral cwd: the server's own may be a project.
-  const result = await runCliProbe(bin, ARGS, { env, cwd: tmpdir(), timeoutMs: RUN_TIMEOUT_MS });
-  return result.failed ? null : result.stdout;
+/** `run` for the real CLI; `cli` is injected by tests. */
+export function claudeRunner(cli = { resolve: resolveClaudeCli, probe: runCliProbe }) {
+  return async (configDir: string): Promise<string | null> => {
+    // What a turn would refuse (API key, cloud provider) must not be billed here either.
+    if (await checkSubscriptionAuth(isDefaultConfigDir(configDir) ? undefined : configDir)) return null;
+    const env = envForDir(configDir);
+    const bin = await cli.resolve(env);
+    if (!bin) return null;
+    // A neutral cwd: the server's own may be a project.
+    const result = await cli.probe(bin, ARGS, { env, cwd: tmpdir(), timeoutMs: RUN_TIMEOUT_MS });
+    return result.failed ? null : result.stdout;
+  };
 }
 
 export type WarmUpDeps = {
@@ -87,6 +94,8 @@ export type WarmUpDeps = {
 async function warmOne(account: Account, dataDir: string, run: NonNullable<WarmUpDeps["run"]>, clock: () => number): Promise<void> {
   const result = parseWarmUpOutput((await run(account.configDir)) ?? "");
   const now = clock();
+  // Removed meanwhile: leave no state behind. Read outside the state lock, as in refreshUsage.
+  if (!readAccounts(dataDir).accounts.some((a) => a.id === account.id)) return;
   updateState((s) => {
     for (const [name, w] of Object.entries(result.windows)) recordWindow(s, account.id, name as WindowName, { ...w, updatedAt: now });
     if (result.ok) {
@@ -101,7 +110,7 @@ async function warmOne(account: Account, dataDir: string, run: NonNullable<WarmU
 }
 
 export function makeWarmUp(deps: WarmUpDeps = {}): WarmUp {
-  const run = deps.run ?? runClaude;
+  const run = deps.run ?? claudeRunner();
   const clock = deps.now ?? Date.now;
   return (accounts, dataDir, servingId) => {
     const now = clock();

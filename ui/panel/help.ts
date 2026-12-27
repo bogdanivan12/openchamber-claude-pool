@@ -94,7 +94,7 @@ export const FAQ: FaqGroup[] = [
       {
         q: "Where do the usage numbers come from, and how fresh are they?",
         a: [
-          "From Anthropic's usage endpoint, read with each account's own login, plus the rate-limit information Claude sends during chats. They refresh when you open this panel or press Refresh (at most every 45 seconds), and before a Claude Pool message picks an account when the numbers are more than 2 minutes old and the account is close to full (or the chat is new). That check waits at most 1.5 seconds; a slower answer is used for the next message. Nothing polls in the background and no daemon is left running.",
+          "From Anthropic's usage endpoint, read with each account's own login, plus the rate-limit information Claude sends during chats. They refresh when you open this panel or press Refresh (at most every 45 seconds), and before a Claude Pool message picks an account when the numbers are more than 2 minutes old and the account is close to full (or the chat is new or has to move). That check waits at most 1.5 seconds; a slower answer is used for the next message. Nothing polls in the background and no daemon is left running.",
         ],
       },
       {

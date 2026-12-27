@@ -189,3 +189,17 @@ describe("accounts", () => {
     else expect(run).not.toThrow();
   });
 });
+
+describe("unknown fields", () => {
+  it("survive a write, so a later version's settings are not dropped", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pool-accounts-unknown-"));
+    writeFileSync(join(dir, "accounts.json"), JSON.stringify({
+      version: 1, threshold: 100, later: { on: true },
+      accounts: [{ id: "aaaaaa", label: "a", configDir: join(dir, "a"), order: 0, enabled: true, laterField: 7 }],
+    }));
+    updateAccounts((f) => { f.accounts[0].label = "b"; }, dir);
+    const raw = JSON.parse(readFileSync(join(dir, "accounts.json"), "utf8"));
+    expect(raw.later).toEqual({ on: true });
+    expect(raw.accounts[0]).toMatchObject({ label: "b", laterField: 7 });
+  });
+});

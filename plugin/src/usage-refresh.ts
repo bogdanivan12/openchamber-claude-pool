@@ -17,9 +17,9 @@ const READ_TIMEOUT_MS = 5000;
 export function makeUsageFreshener(deps: UsageDeps = {}, budgetMs: number = FRESHEN_BUDGET_MS): UsageFreshener {
   const lastAttempt = new Map<string, number>();
   const inFlight = new Map<string, Promise<unknown>>();
-  return async (accounts: Account[], dataDir: string, newConversation: boolean) => {
+  return async (accounts: Account[], dataDir: string, picking: boolean) => {
     const now = (deps.now ?? Date.now)();
-    const due = accountsToFreshen(accounts, readState(dataDir), now, { newConversation })
+    const due = accountsToFreshen(accounts, readState(dataDir), now, { picking })
       .filter((a) => inFlight.has(a.id) || now - (lastAttempt.get(a.id) ?? -Infinity) > STALE_USAGE_MS);
     if (due.length === 0) return;
     const waits = due.map((a) => {

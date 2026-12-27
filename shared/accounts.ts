@@ -11,7 +11,7 @@ import { readJsonFile, sleepSync, withLock, writeJsonAtomic } from "./store-io.t
  */
 const LEGACY_THRESHOLD = 100;
 
-const accountSchema = z.object({
+const accountShape = {
   id: z.string().regex(/^[0-9a-f]{6}$/),
   label: z.string().trim().min(1).max(40),
   configDir: z.string().min(1),
@@ -19,17 +19,21 @@ const accountSchema = z.object({
   enabled: z.boolean(),
   email: z.string().optional(),
   plan: z.string().optional(),
-});
-const fileSchema = z.object({
+};
+// Loose, so a later version's settings survive a write by this one.
+const accountSchema = z.looseObject(accountShape);
+const fileShape = {
   version: z.literal(1),
   accounts: z.array(accountSchema),
   threshold: z.number().optional(),
   /** Start idle accounts' 5-hour windows early. Absent = on. */
   warmUp: z.boolean().optional(),
-});
+};
+const fileSchema = z.looseObject(fileShape);
 
-export type Account = z.infer<typeof accountSchema>;
-export type AccountsFile = z.infer<typeof fileSchema>;
+// Typed from the shapes, not the loose schemas, so a misspelled field is still a type error.
+export type Account = z.infer<z.ZodObject<typeof accountShape>>;
+export type AccountsFile = Omit<z.infer<z.ZodObject<typeof fileShape>>, "accounts"> & { accounts: Account[] };
 
 export const emptyAccounts = (): AccountsFile => ({ version: 1, accounts: [], threshold: LEGACY_THRESHOLD });
 

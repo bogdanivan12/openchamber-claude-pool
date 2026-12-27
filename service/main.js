@@ -6225,7 +6225,7 @@ function withLock(lockPath, fn, opts = {}) {
 
 // shared/accounts.ts
 var LEGACY_THRESHOLD = 100;
-var accountSchema = object({
+var accountShape = {
   id: string2().regex(/^[0-9a-f]{6}$/),
   label: string2().trim().min(1).max(40),
   configDir: string2().min(1),
@@ -6233,13 +6233,15 @@ var accountSchema = object({
   enabled: boolean2(),
   email: string2().optional(),
   plan: string2().optional()
-});
-var fileSchema = object({
+};
+var accountSchema = looseObject(accountShape);
+var fileShape = {
   version: literal(1),
   accounts: array(accountSchema),
   threshold: number2().optional(),
   warmUp: boolean2().optional()
-});
+};
+var fileSchema = looseObject(fileShape);
 var emptyAccounts = () => ({ version: 1, accounts: [], threshold: LEGACY_THRESHOLD });
 
 class CorruptError extends Error {
@@ -7264,7 +7266,10 @@ function loginRoutes(deps = {}) {
       }
       let warning;
       try {
-        saveState((s) => setNeedsLogin(s, p.id, false), dataDir);
+        saveState((s) => {
+          setNeedsLogin(s, p.id, false);
+          delete accountState(s, p.id).warmUpNextAt;
+        }, dataDir);
       } catch (err) {
         warning = err instanceof Error ? err.message : "Could not clear the sign-in warning.";
       }

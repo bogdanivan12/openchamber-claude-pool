@@ -11,6 +11,9 @@ export async function startMockedProxy(label: string) {
   // Env must be set before the proxy modules load.
   const tmp = mkdtempSync(join(tmpdir(), `opencode-claude-${label}-`));
   process.env.XDG_DATA_HOME = tmp;
+  // A test run directly (not through run.ts) must not read or message real accounts either.
+  process.env.CLAUDE_POOL_WARM_UP ??= "off";
+  process.env.CLAUDE_POOL_USAGE_REFRESH ??= "off";
   // Mocked turns ignore interrupt(); don't wait the real grace for them.
   process.env.OPENCODE_CLAUDE_STOP_GRACE_MS ??= "50";
   process.env.OPENCODE_CLAUDE_RATE_LIMIT_STORE = join(tmp, "rate-limit.json");

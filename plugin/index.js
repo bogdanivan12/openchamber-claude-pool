@@ -54468,7 +54468,7 @@ function withLock(lockPath, fn, opts = {}) {
 
 // shared/accounts.ts
 var LEGACY_THRESHOLD = 100;
-var accountSchema = object({
+var accountShape = {
   id: string2().regex(/^[0-9a-f]{6}$/),
   label: string2().trim().min(1).max(40),
   configDir: string2().min(1),
@@ -54476,13 +54476,15 @@ var accountSchema = object({
   enabled: boolean2(),
   email: string2().optional(),
   plan: string2().optional()
-});
-var fileSchema = object({
+};
+var accountSchema = looseObject(accountShape);
+var fileShape = {
   version: literal(1),
   accounts: array(accountSchema),
   threshold: number2().optional(),
   warmUp: boolean2().optional()
-});
+};
+var fileSchema = looseObject(fileShape);
 var emptyAccounts = () => ({ version: 1, accounts: [], threshold: LEGACY_THRESHOLD });
 
 class CorruptError extends Error {
@@ -57858,8 +57860,9 @@ async function handlePoolChat(req, body, handle, dataDir = poolDataDir()) {
     }
   }
   if (usageFreshener) {
+    const picking = !previous || !isAvailable(previous, readState2(dataDir).accounts[previous.id], Date.now());
     try {
-      await usageFreshener(enabled, dataDir, !previous);
+      await usageFreshener(enabled, dataDir, picking);
     } catch {}
   }
   for (let attempt = 0;attempt < enabled.length; attempt++) {
@@ -58130,7 +58133,7 @@ function accountsToFreshen(accounts, state, now, opts) {
     const stale = wins.some((w) => now - w.updatedAt > STALE_USAGE_MS);
     if (!stale)
       return false;
-    if (opts.newConversation)
+    if (opts.picking)
       return true;
     return wins.some((w) => (w.resetsAt === null || w.resetsAt > now) && w.usedPercent >= NEAR_FULL_PERCENT);
   });
@@ -58142,9 +58145,9 @@ var READ_TIMEOUT_MS = 5000;
 function makeUsageFreshener(deps = {}, budgetMs = FRESHEN_BUDGET_MS) {
   const lastAttempt = new Map;
   const inFlight = new Map;
-  return async (accounts, dataDir, newConversation) => {
+  return async (accounts, dataDir, picking) => {
     const now = (deps.now ?? Date.now)();
-    const due = accountsToFreshen(accounts, readState2(dataDir), now, { newConversation }).filter((a) => inFlight.has(a.id) || now - (lastAttempt.get(a.id) ?? -Infinity) > STALE_USAGE_MS);
+    const due = accountsToFreshen(accounts, readState2(dataDir), now, { picking }).filter((a) => inFlight.has(a.id) || now - (lastAttempt.get(a.id) ?? -Infinity) > STALE_USAGE_MS);
     if (due.length === 0)
       return;
     const waits = due.map((a) => {
@@ -58228,17 +58231,23 @@ function accountsToWarm(accounts, state, now, servingId) {
     return (st?.windows.five_hour?.resetsAt ?? 0) <= now && (st?.warmUpNextAt ?? 0) <= now;
   });
 }
-async function runClaude(configDir) {
-  const env = envForDir(configDir);
-  const bin = await resolveClaudeCli(env);
-  if (!bin)
-    return null;
-  const result = await runCliProbe(bin, ARGS, { env, cwd: tmpdir(), timeoutMs: RUN_TIMEOUT_MS });
-  return result.failed ? null : result.stdout;
+function claudeRunner(cli = { resolve: resolveClaudeCli, probe: runCliProbe }) {
+  return async (configDir) => {
+    if (await checkSubscriptionAuth(isDefaultConfigDir(configDir) ? undefined : configDir))
+      return null;
+    const env = envForDir(configDir);
+    const bin = await cli.resolve(env);
+    if (!bin)
+      return null;
+    const result = await cli.probe(bin, ARGS, { env, cwd: tmpdir(), timeoutMs: RUN_TIMEOUT_MS });
+    return result.failed ? null : result.stdout;
+  };
 }
 async function warmOne(account, dataDir, run, clock) {
   const result = parseWarmUpOutput(await run(account.configDir) ?? "");
   const now = clock();
+  if (!readAccounts(dataDir).accounts.some((a) => a.id === account.id))
+    return;
   updateState((s) => {
     for (const [name, w] of Object.entries(result.windows))
       recordWindow(s, account.id, name, { ...w, updatedAt: now });
@@ -58255,7 +58264,7 @@ async function warmOne(account, dataDir, run, clock) {
     log.warn("[claude-pool] warm-up message did not go through", { account: account.id });
 }
 function makeWarmUp(deps = {}) {
-  const run = deps.run ?? runClaude;
+  const run = deps.run ?? claudeRunner();
   const clock = deps.now ?? Date.now;
   return (accounts, dataDir, servingId) => {
     const now = clock();

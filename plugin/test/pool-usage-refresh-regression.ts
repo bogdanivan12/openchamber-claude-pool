@@ -1,6 +1,6 @@
 /**
  * Regression: before a pool request picks an account, usage that is stale is re-read
- * (only for accounts near full, or for every account on a new conversation), within a
+ * (only for accounts near full, or for every account when one has to be picked), within a
  * time budget; a slow read does not hold the request and still lands in state.json.
  * Run: bun plugin/test/pool-usage-refresh-regression.ts
  */
@@ -94,6 +94,26 @@ try {
   await new Promise((r) => setTimeout(r, 700));
   assert.equal(readState(home).accounts.aaaaaa.windows.five_hour?.usedPercent, 50, "the slow read still landed");
   assert.equal(readState(home).accounts.bbbbbb.windows.five_hour?.usedPercent, 30);
+
+  // 4. A running conversation whose account is stored as full has to move: every stale account is
+  // re-read, not only those near full, and the pick uses the new numbers.
+  const C_DIR = mkdtempSync(join(tmpdir(), "pool-ur-c-"));
+  updateAccounts((f) => { f.accounts.push({ id: "cccccc", label: "c", configDir: C_DIR, order: 2, enabled: true }); }, home);
+  setUsageFreshener(makeUsageFreshener({ readCredential, fetch: fakeFetch }, 1000));
+  delayMs = 0;
+  updateState((s) => {
+    s.accounts.aaaaaa.windows = { five_hour: { usedPercent: 100, resetsAt: now + 3600_000, updatedAt: stale } };
+    s.accounts.bbbbbb.windows = { five_hour: { usedPercent: 10, resetsAt: now + 3600_000, updatedAt: stale } };
+    recordWindow(s, "cccccc", "five_hour", { usedPercent: 50, resetsAt: now + 3600_000, updatedAt: stale });
+    bindConversation(s, "s-move", "aaaaaa", Date.now());
+  }, home);
+  usage[A_DIR] = 100;
+  usage[B_DIR] = 100;
+  usage[C_DIR] = 5;
+  reads.length = 0;
+  res = await send("s-move"); assert.equal(res.status, 200); await res.text();
+  assert.deepEqual([...reads].sort(), [A_DIR, B_DIR, C_DIR].sort(), "a chat that has to move re-reads every stale account");
+  assert.equal(seenDirs.at(-1), C_DIR, "B's fresh 100% sends the chat to C");
 
   console.log("pool-usage-refresh-regression: ok");
 } finally {

@@ -12,7 +12,9 @@ const { updateAccounts, readAccounts } = await import("../../shared/accounts.ts"
 const { readState, updateState, recordWindow, setNeedsLogin, markLimited, bindConversation } = await import("../../shared/state.ts");
 const { handlePoolChat, setWarmUp } = await import("../src/pool-proxy.ts");
 const { putBridge, deleteBridge } = await import("../src/bridge-pool.ts");
-const { accountsToWarm, makeWarmUp, parseWarmUpOutput, WARM_UP_RETRY_MS } = await import("../src/warm-up.ts");
+const { setAuthStatusProbe } = await import("../src/detect.ts");
+const { defaultConfigDir } = await import("../../shared/paths.ts");
+const { accountsToWarm, claudeRunner, makeWarmUp, parseWarmUpOutput, WARM_UP_RETRY_MS } = await import("../src/warm-up.ts");
 
 const H = 3600_000;
 const sec = (ms: number) => Math.floor(ms / 1000);
@@ -147,6 +149,60 @@ try {
     await handlePoolChat(request("s1"), {}, ok, dir);
     await settle();
     assert.equal(readState(dir).accounts.f00002.limitedUntil, until);
+  }
+  // 8. a turn retried after a 429 calls the hook once
+  {
+    const dir = fresh(["9a0001", "9a0002"]);
+    let calls = 0;
+    let turns = 0;
+    setWarmUp(() => { calls++; });
+    const limited = async () =>
+      ++turns === 1 ? Response.json({ error: { code: "claude_session_limit", retry_after: 60 } }, { status: 429 }) : new Response("ok");
+    assert.equal((await handlePoolChat(request("s1"), {}, limited, dir)).status, 200);
+    assert.equal(turns, 2);
+    assert.equal(calls, 1);
+  }
+
+  // 9. a hook that throws does not fail the request
+  {
+    const dir = fresh(["9b0001", "9b0002"]);
+    setWarmUp(() => { throw new Error("boom"); });
+    assert.equal((await handlePoolChat(request("s1"), {}, ok, dir)).status, 200);
+  }
+
+  // 10. an account removed while its warm-up runs leaves no state behind
+  {
+    const dir = fresh(["9c0001", "9c0002"]);
+    setWarmUp(makeWarmUp({ run: async () => {
+      updateAccounts((f) => { f.accounts = f.accounts.filter((a) => a.id !== "9c0002"); }, dir);
+      updateState((s) => { delete s.accounts["9c0002"]; }, dir);
+      return [event({ utilization: 0.01, resetsAt: sec(Date.now() + 5 * H) }), done].join("\n");
+    } }));
+    await handlePoolChat(request("s1"), {}, ok, dir);
+    await settle();
+    assert.equal(readState(dir).accounts["9c0002"], undefined);
+  }
+
+  // 11. the runner refuses what a normal turn refuses (API key, cloud provider) and sends nothing
+  {
+    const sent: unknown[] = [];
+    const checked: Array<string | undefined> = [];
+    const run = claudeRunner({
+      resolve: async () => "claude-fake",
+      probe: async (_bin, args) => { sent.push(args); return { failed: false, stdout: done } as any; },
+    });
+    const dir = join(tmpdir(), "pool-warm-auth");
+    for (const detail of ["api-key-only", "third-party-provider"]) {
+      setAuthStatusProbe((d) => { checked.push(d); return { loggedIn: false, detail }; });
+      assert.equal(await run(dir), null);
+    }
+    assert.equal(sent.length, 0);
+    setAuthStatusProbe((d) => { checked.push(d); return { loggedIn: true, detail: "auth-status-oauth" }; });
+    assert.equal(await run(dir), done);
+    assert.equal(await run(defaultConfigDir()), done);
+    assert.equal(sent.length, 2);
+    assert.deepEqual(checked, [dir, dir, dir, undefined], "the default dir is checked like a turn on it: without a config dir");
+    setAuthStatusProbe(null);
   }
 } finally {
   setWarmUp(null);

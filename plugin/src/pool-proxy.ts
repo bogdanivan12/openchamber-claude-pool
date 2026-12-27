@@ -1,6 +1,6 @@
 import { enabledAccounts, findByConfigDir, readAccounts, warmUpEnabled, type Account } from "../../shared/accounts.ts";
 import { defaultConfigDir, isDefaultConfigDir, poolDataDir } from "../../shared/paths.ts";
-import { route } from "../../shared/router.ts";
+import { isAvailable, route } from "../../shared/router.ts";
 import { bindConversation, markLimited, readState, touchConversation, updateState, type PoolState } from "../../shared/state.ts";
 import { findBridgeByConversation } from "./bridge-pool.js";
 import { ACCOUNT_HEADER, CONFIG_DIR_HEADER, KIND_HEADER, SESSION_HEADER } from "./constants.js";
@@ -14,8 +14,8 @@ export function setMigrationHook(fn: MigrationHook | null): void {
   migrationHook = fn;
 }
 
-/** Re-reads usage before a pool request routes; `newConversation` = the request has no bound account. */
-export type UsageFreshener = (accounts: Account[], dataDir: string, newConversation: boolean) => Promise<void>;
+/** Re-reads usage before a pool request routes; `picking` = an account has to be chosen, not just kept. */
+export type UsageFreshener = (accounts: Account[], dataDir: string, picking: boolean) => Promise<void>;
 let usageFreshener: UsageFreshener | null = null;
 export function setUsageFreshener(fn: UsageFreshener | null): void {
   usageFreshener = fn;
@@ -193,7 +193,8 @@ export async function handlePoolChat(req: Request, body: any, handle: ChatHandle
 
   // Fresh numbers before the pick, so an account near its limit is judged on its real usage.
   if (usageFreshener) {
-    try { await usageFreshener(enabled, dataDir, !previous); } catch { /* route on the last known numbers */ }
+    const picking = !previous || !isAvailable(previous, readState(dataDir).accounts[previous.id], Date.now());
+    try { await usageFreshener(enabled, dataDir, picking); } catch { /* route on the last known numbers */ }
   }
 
   for (let attempt = 0; attempt < enabled.length; attempt++) {
