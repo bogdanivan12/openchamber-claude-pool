@@ -1,6 +1,6 @@
 /**
  * Regression: pool routing. Fixed providers use their account's dir; the pool
- * picks by headroom, sticks to a conversation, reruns a turn on another
+ * picks by expiring weekly quota (then 5-hour window), sticks to a conversation, reruns a turn on another
  * account when one hits its limit before output, and answers 429 with the
  * earliest reset when every account is limited.
  * Run: bun plugin/test/pool-failover-regression.ts
@@ -56,7 +56,7 @@ try {
   res = await send("bbbbbb", "s-fixed-b"); assert.equal(res.status, 200); await res.text();
   assert.equal(seenDirs.at(-1), B_DIR);
 
-  // 2. pool picks the most headroom and binds the conversation
+  // 2. weekly usage and 5-hour resets tie, so pool picks the most 5-hour room and binds the conversation
   const now = Date.now();
   updateState((s) => {
     recordWindow(s, "aaaaaa", "five_hour", { usedPercent: 60, resetsAt: now + 3600_000, updatedAt: now });
