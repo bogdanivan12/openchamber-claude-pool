@@ -2,7 +2,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { cancelClaudeCliLogin, startClaudeCliLogin, submitClaudeCliLoginCode } from "../../plugin/src/cli-login.ts";
 import { newAccountId, readAccounts, updateAccounts, type Account } from "../../shared/accounts.ts";
 import { newAccountDir, poolDataDir } from "../../shared/paths.ts";
-import { setNeedsLogin, updateState } from "../../shared/state.ts";
+import { accountState, setNeedsLogin, updateState } from "../../shared/state.ts";
 import { NAME_TAKEN, bad, bodyObject, labelTaken, NOT_OBJECT, uniqueLabel } from "./accounts-api.ts";
 import { envForDir, logoutDir, readAuthStatus } from "./auth-status.ts";
 import type { Route } from "./http.ts";
@@ -177,7 +177,10 @@ export function loginRoutes(deps: {
       }
       let warning: string | undefined;
       try {
-        saveState((s) => setNeedsLogin(s, p.id, false), dataDir);
+        saveState((s) => {
+          setNeedsLogin(s, p.id, false);
+          delete accountState(s, p.id).warmUpNextAt; // may be another Claude account now, never warmed up
+        }, dataDir);
       } catch (err) {
         warning = err instanceof Error ? err.message : "Could not clear the sign-in warning.";
       }

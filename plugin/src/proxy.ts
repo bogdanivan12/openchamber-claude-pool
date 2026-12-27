@@ -78,6 +78,7 @@ import { serve, type ProxyServer } from "./node-serve.js";
 import { installPoolStateBridge } from "./pool-state-bridge.js";
 import { installTranscriptMigration } from "./migrate.js";
 import { installUsageFreshener } from "./usage-refresh.js";
+import { installWarmUp } from "./warm-up.js";
 import { checkSubscriptionAuth } from "./detect.js";
 import { handlePoolChat } from "./pool-proxy.js";
 import {
@@ -331,6 +332,7 @@ export async function startProxy(): Promise<number> {
   installPoolStateBridge();
   installTranscriptMigration();
   installUsageFreshener();
+  installWarmUp();
 
   // Only reuse a sibling listener when the operator pinned a port.
   if (REQUESTED_PROXY_PORT > 0) {

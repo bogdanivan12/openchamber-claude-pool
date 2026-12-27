@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   emptyAccounts, enabledAccounts, findByConfigDir,
-  newAccountId, readAccounts, readWithRetry, updateAccounts,
+  newAccountId, readAccounts, readWithRetry, updateAccounts, warmUpEnabled,
 } from "./accounts.ts";
 
 const dir = () => mkdtempSync(join(tmpdir(), "pool-acc-"));
@@ -32,6 +32,15 @@ describe("accounts", () => {
     }, d);
     const read = readAccounts(d);
     expect(read.accounts[0].configDir).toBe(join(homedir(), ".claude"));
+  });
+
+  it("warm-up is on unless switched off, and the switch survives later updates", () => {
+    const d = dir();
+    expect(warmUpEnabled(emptyAccounts())).toBe(true);
+    updateAccounts((f) => { f.warmUp = false; }, d);
+    expect(warmUpEnabled(readAccounts(d))).toBe(false);
+    updateAccounts(() => {}, d);
+    expect(warmUpEnabled(readAccounts(d))).toBe(false);
   });
 
   it("corrupt file is moved to .bak and reads as empty", () => {
@@ -178,5 +187,19 @@ describe("accounts", () => {
     }, d);
     if (process.platform === "win32") expect(run).toThrow("duplicate configDir");
     else expect(run).not.toThrow();
+  });
+});
+
+describe("unknown fields", () => {
+  it("survive a write, so a later version's settings are not dropped", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pool-accounts-unknown-"));
+    writeFileSync(join(dir, "accounts.json"), JSON.stringify({
+      version: 1, threshold: 100, later: { on: true },
+      accounts: [{ id: "aaaaaa", label: "a", configDir: join(dir, "a"), order: 0, enabled: true, laterField: 7 }],
+    }));
+    updateAccounts((f) => { f.accounts[0].label = "b"; }, dir);
+    const raw = JSON.parse(readFileSync(join(dir, "accounts.json"), "utf8"));
+    expect(raw.later).toEqual({ on: true });
+    expect(raw.accounts[0]).toMatchObject({ label: "b", laterField: 7 });
   });
 });

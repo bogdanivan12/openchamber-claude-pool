@@ -45,7 +45,8 @@ async function call<T>(host: Host, method: string, path: string, body?: unknown,
 const id = encodeURIComponent;
 
 export const api = (host: Host) => ({
-  list: () => call<{ accounts: AccountView[]; recoveredBackup: boolean; cliFound: boolean }>(host, "GET", "/api/accounts"),
+  list: () => call<{ accounts: AccountView[]; recoveredBackup: boolean; cliFound: boolean; warmUp: boolean }>(host, "GET", "/api/accounts"),
+  settings: (p: { warmUp: boolean }) => call<{ warmUp: boolean }>(host, "PUT", "/api/settings", p),
   candidates: () => call<{ candidates: string[] }>(host, "GET", "/api/import-candidates"),
   import: (configDirs: string[]) => call<{ added: unknown[]; skipped: { configDir: string; reason: string }[] }>(host, "POST", "/api/import", { configDirs }),
   patch: (accountId: string, p: { label?: string; enabled?: boolean }) => call<unknown>(host, "PATCH", `/api/accounts/${id(accountId)}`, p),

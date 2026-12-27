@@ -73,8 +73,15 @@ export function renderList(ctx: Ctx, page: HTMLElement): void {
   if (data.accounts.length > 0) {
     const list = el("div", "accounts");
     data.accounts.forEach((a, i) => list.append(accountCard(ctx, a, i, data.accounts, now)));
-    page.append(list);
+    page.append(list, warmUpSetting(ctx, data.warmUp));
   }
+}
+
+function warmUpSetting(ctx: Ctx, on: boolean): HTMLElement {
+  const box = el("div", "setting");
+  mountSwitch(box, { label: "Start 5-hour windows early", checked: on, onChange: (v) => void ctx.run(async () => { await ctx.client.settings({ warmUp: v }); }) });
+  box.append(el("p", "muted small hint", "When you send a Claude Pool message, accounts with no 5-hour window running get one tiny Haiku message, so their windows reset sooner. It adds no weekly quota."));
+  return box;
 }
 
 /** Placeholder rows in the shape of the account list, shown until the first answer. */

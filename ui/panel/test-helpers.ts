@@ -78,6 +78,7 @@ export class FakeService {
   accounts: AccountView[] = [];
   recoveredBackup = false;
   cliFound = true;
+  warmUp = true;
   candidates: string[] = [];
   skipped: { configDir: string; reason: string }[] = [];
   login: LoginView = { state: "idle" };
@@ -105,7 +106,8 @@ export class FakeService {
     const { method, path, body } = q;
     const err = (error: string, status = 400) => ({ status, json: { error } });
     const idMatch = path.match(/^\/api\/accounts\/([^/]+)$/);
-    if (method === "GET" && path === "/api/accounts") return { json: { accounts: this.accounts, recoveredBackup: this.recoveredBackup, cliFound: this.cliFound } };
+    if (method === "GET" && path === "/api/accounts") return { json: { accounts: this.accounts, recoveredBackup: this.recoveredBackup, cliFound: this.cliFound, warmUp: this.warmUp } };
+    if (method === "PUT" && path === "/api/settings") { this.warmUp = body.warmUp; return { json: { warmUp: this.warmUp } }; }
     if (method === "GET" && path === "/api/import-candidates") return { json: { candidates: this.candidates } };
     if (method === "POST" && path === "/api/import") {
       const skippedDirs = new Set(this.skipped.map((s) => s.configDir));

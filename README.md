@@ -2,7 +2,7 @@
 
 An [OpenChamber](https://github.com/openchamber/openchamber) extension that lets you use several Claude subscriptions (Pro or Max) at once. It adds a failover **pool** provider, one provider per account, a panel to add and manage accounts, a usage card with a group per account, and a Work Status section with a 5h bar per enabled account.
 
-Status: 0.5.0, not yet published.
+Status: 0.6.0, not yet published.
 
 ## Requirements
 
@@ -29,7 +29,7 @@ Open the **Claude Pool** panel.
 - **Import**: lists the existing Claude Code logins on this computer (`~/.claude` and `~/.claude-*`). Tick the ones you want and import them. Logins that are not a Claude subscription, or are already in the pool, are skipped with a reason.
 - **Add account**: type a name (names must be unique), press Start, sign in on the Claude page that opens, and paste the code it shows. A wrong code on a new account cancels that sign-in: the panel shows a "Sign-in failed" banner with a Back button, the half-created account and its folder are discarded, and you press "Add account" again to retry. A wrong code for an existing account ("Sign in again") leaves that account untouched. New accounts get their own folder in `~/.claude-pool/accounts/<id>`.
 
-Other panel actions: turn an account on or off ("In pool"), and from the "⋯" menu on each account rename, reorder (Move up / Move down) and remove. Removing never deletes a login folder unless you tick "Also sign out and delete this account's folder", and that box only appears for folders the pool created. For those, `claude auth logout` is run before the folder is deleted. Folders you imported are never deleted.
+Other panel actions: turn an account on or off ("In pool"), switch "Start 5-hour windows early" (under the account list) on or off, and from the "⋯" menu on each account rename, reorder (Move up / Move down) and remove. Removing never deletes a login folder unless you tick "Also sign out and delete this account's folder", and that box only appears for folders the pool created. For those, `claude auth logout` is run before the folder is deleted. Folders you imported are never deleted.
 
 ## Using it
 
@@ -43,8 +43,9 @@ The model picker shows these providers only when at least one account is enabled
 How the pool behaves:
 
 - A conversation sticks to its account until that account is full (100% of its 5h or 7-day window) or hits a limit. There is no switch threshold to set: accounts are used up to their real limit.
-- Before a `Claude Pool` request picks an account, usage older than 2 minutes is read again from Anthropic: for every account on a new conversation, and only for accounts at 85% or more on a running one. The request waits at most 1.5 s for it; a slower read is still saved and used by the next request. A 429 from the usage endpoint pauses reads of that account for the service and the plugin alike.
-- Then the conversation moves to the account with the most headroom. If the account refuses a turn with a limit before any output was streamed, the turn is retried automatically on the next account.
+- Before a `Claude Pool` request picks an account, usage older than 2 minutes is read again from Anthropic: for every account on a new conversation or when a running one has to move, and otherwise only for accounts at 85% or more. The request waits at most 1.5 s for it; a slower read is still saved and used by the next request. A 429 from the usage endpoint pauses reads of that account for the service and the plugin alike.
+- A new conversation, or one that has to move, goes to the available account whose weekly allowance is expiring fastest: the share left divided by the hours until its weekly reset (an unknown reset counts as a week away). What is unused at the reset is lost, so 30% left with a day to go is used before 40% left with six days to go. When accounts are about equal (within 10%), the one whose 5-hour window resets sooner wins (resets within 10 minutes of each other count as the same), then the one with more 5-hour room, then the one higher in the list. If the account refuses a turn with a limit before any output was streamed, the turn is retried automatically on the next account.
+- Start 5-hour windows early: an account's 5-hour window starts at its first message. When you send a `Claude Pool` request, every other available account with no 5-hour window running gets one tiny Haiku message (under 1,000 tokens), without delaying yours. It is sent only when the pool is used, never on a timer, at most once per window, and a failed one is retried after 10 minutes at the earliest. It adds no weekly allowance; it only makes the 5-hour resets come sooner. It is on by default; switch it off under the account list (`warmUp: false` in `accounts.json`). The `Claude · name` providers never trigger it.
 - On a move, the Claude session transcript is copied to the new account's folder so the conversation keeps its context. The first turn after a move has a cold prompt cache, so it reads (and bills) the whole context again.
 - If no account is available, the proxy answers 429. That happens when every account is full or at a hard limit. The message names the earliest time one frees up. When no reset time is known, it says the accounts are limited or signed out, and the retry-after is 10 minutes.
 
@@ -61,11 +62,11 @@ The Work Status section "Claude Pool" has one row per enabled account with its 5
 - Requests go through a local OpenCode plugin (a fork of opencode-claude, in `plugin/`) that calls the Claude Agent SDK, which runs your `claude` CLI. The plugin watches `accounts.json` and updates the providers when it changes.
 - Usage is read from Anthropic's OAuth usage endpoint for each account, and from rate-limit events during turns.
 - The extension reads the OAuth login that Claude Code stored; it never writes or refreshes tokens and never logs them.
-- Nothing runs permanently. The extension's service is started by OpenChamber on demand and stopped by it after idle, and nothing polls in the background.
+- Nothing runs permanently. The extension's service is started by OpenChamber on demand and stopped by it after idle, and nothing polls in the background. The warm-up runs `claude -p` from the plugin, only during a pool request.
 
 ## Use at your own risk
 
-Anthropic's terms say plan limits assume ordinary, individual use. There are public reports of accounts suspended for automatic rotation across several subscriptions. Claude Pool does not hide what it does. Decide whether the pool fits how you use your accounts; per-account providers work without it.
+Anthropic's terms say plan limits assume ordinary, individual use. There are public reports of accounts suspended for automatic rotation across several subscriptions. Claude Pool does not hide what it does. "Start 5-hour windows early" (on by default) sends an automatic message from every idle account; you can switch it off under the account list. Decide whether the pool fits how you use your accounts; per-account providers work without it.
 
 This is an independent community project, not affiliated with or endorsed by Anthropic.
 

@@ -145,11 +145,11 @@ export const NEAR_FULL_PERCENT = 85;
 
 /**
  * The accounts whose usage should be re-read before routing: usable ones (not signed out, not
- * limited, not in a read cooldown) whose numbers are stale or missing, and, unless the
- * conversation is new, only those near full. Far from full, a stale number cannot change the pick
- * for a running conversation, so it is not worth the wait.
+ * limited, not in a read cooldown) whose numbers are stale or missing, and, unless an account is
+ * being picked (new conversation, or its account is no longer available), only those near full. Far
+ * from full, a stale number cannot move a running conversation, so it is not worth the wait.
  */
-export function accountsToFreshen(accounts: Account[], state: PoolState, now: number, opts: { newConversation: boolean }): Account[] {
+export function accountsToFreshen(accounts: Account[], state: PoolState, now: number, opts: { picking: boolean }): Account[] {
   return accounts.filter((a) => {
     const st = state.accounts[a.id];
     if (!a.enabled || st?.needsLogin) return false;
@@ -158,7 +158,7 @@ export function accountsToFreshen(accounts: Account[], state: PoolState, now: nu
     if (wins.length === 0) return true;
     const stale = wins.some((w) => now - w.updatedAt > STALE_USAGE_MS);
     if (!stale) return false;
-    if (opts.newConversation) return true;
+    if (opts.picking) return true;
     return wins.some((w) => (w.resetsAt === null || w.resetsAt > now) && w.usedPercent >= NEAR_FULL_PERCENT);
   });
 }

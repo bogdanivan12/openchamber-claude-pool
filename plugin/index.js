@@ -54468,7 +54468,7 @@ function withLock(lockPath, fn, opts = {}) {
 
 // shared/accounts.ts
 var LEGACY_THRESHOLD = 100;
-var accountSchema = object({
+var accountShape = {
   id: string2().regex(/^[0-9a-f]{6}$/),
   label: string2().trim().min(1).max(40),
   configDir: string2().min(1),
@@ -54476,12 +54476,15 @@ var accountSchema = object({
   enabled: boolean2(),
   email: string2().optional(),
   plan: string2().optional()
-});
-var fileSchema = object({
+};
+var accountSchema = looseObject(accountShape);
+var fileShape = {
   version: literal(1),
   accounts: array(accountSchema),
-  threshold: number2().optional()
-});
+  threshold: number2().optional(),
+  warmUp: boolean2().optional()
+};
+var fileSchema = looseObject(fileShape);
 var emptyAccounts = () => ({ version: 1, accounts: [], threshold: LEGACY_THRESHOLD });
 
 class CorruptError extends Error {
@@ -54557,6 +54560,7 @@ function readAccounts(dataDir = poolDataDir()) {
     return emptyAccounts();
   }
 }
+var warmUpEnabled = (file) => file.warmUp !== false;
 var enabledAccounts = (file) => file.accounts.filter((a) => a.enabled).sort((a, b) => a.order - b.order);
 function findByConfigDir(file, dir, platform = process.platform) {
   const wanted = dir ?? defaultConfigDir();
@@ -54599,6 +54603,14 @@ function buildClaudeCodeChildEnv(baseEnv = process.env) {
   }
   return env;
 }
+function envForDir(configDir) {
+  const env = { ...buildClaudeCodeChildEnv(process.env) };
+  if (isDefaultConfigDir(configDir))
+    delete env.CLAUDE_CONFIG_DIR;
+  else
+    env.CLAUDE_CONFIG_DIR = configDir;
+  return env;
+}
 
 // plugin/src/executable-path.ts
 import { spawn } from "node:child_process";
@@ -54634,6 +54646,7 @@ function runCliProbe(command, args, options) {
       const [file, argv] = cliInvocation(command, args);
       child = spawn(file, argv, {
         env: options.env,
+        cwd: options.cwd,
         windowsHide: true,
         stdio: ["ignore", "pipe", "ignore"]
       });
@@ -57513,7 +57526,8 @@ var accountSchema2 = looseObject({
   windows: object({ five_hour: windowSchema.optional(), seven_day: windowSchema.optional() }),
   limitedUntil: number2().nullable(),
   needsLogin: boolean2(),
-  usageCooldownUntil: number2().optional()
+  usageCooldownUntil: number2().optional(),
+  warmUpNextAt: number2().optional()
 });
 var stateSchema = looseObject({
   version: literal(1),
@@ -57624,7 +57638,8 @@ import { dirname as dirname9, join as join10, relative as relative2, resolve as 
 
 // shared/router.ts
 var FULL_PERCENT = 100;
-var liveWindows = (st, now) => Object.values(st?.windows ?? {}).filter((w) => !!w && (w.resetsAt === null || w.resetsAt > now));
+var live = (w, now) => w && (w.resetsAt === null || w.resetsAt > now) ? w : undefined;
+var liveWindows = (st, now) => Object.values(st?.windows ?? {}).filter((w) => !!live(w, now));
 function isAvailable(account, st, now) {
   if (!account.enabled || st?.needsLogin)
     return false;
@@ -57632,8 +57647,32 @@ function isAvailable(account, st, now) {
     return false;
   return liveWindows(st, now).every((w) => w.usedPercent < FULL_PERCENT);
 }
-function headroom(st, now) {
-  return Math.min(FULL_PERCENT, ...liveWindows(st, now).map((w) => FULL_PERCENT - w.usedPercent));
+var HOUR_MS = 3600000;
+var WEEK_HOURS = 7 * 24;
+var FIVE_HOURS_MS = 5 * HOUR_MS;
+var URGENCY_TIE = 0.9;
+var RESET_TIE_MS = 10 * 60000;
+function weeklyUrgency(st, now) {
+  const w = live(st?.windows.seven_day, now);
+  const left = FULL_PERCENT - (w?.usedPercent ?? 0);
+  const hours = w?.resetsAt != null ? Math.max(1, (w.resetsAt - now) / HOUR_MS) : WEEK_HOURS;
+  return left / hours;
+}
+function best(available, state, now) {
+  const rows = available.map((account) => {
+    const st = state.accounts[account.id];
+    const five = live(st?.windows.five_hour, now);
+    return {
+      account,
+      urgency: weeklyUrgency(st, now),
+      resetsAt: five?.resetsAt ?? now + FIVE_HOURS_MS,
+      used: five?.usedPercent ?? 0
+    };
+  });
+  const top = Math.max(...rows.map((r) => r.urgency));
+  const urgent = rows.filter((r) => r.urgency >= top * URGENCY_TIE);
+  const soonest = Math.min(...urgent.map((r) => r.resetsAt));
+  return urgent.filter((r) => r.resetsAt - soonest <= RESET_TIE_MS).sort((a, b) => a.used - b.used || a.account.order - b.account.order)[0].account;
 }
 function nextAvailableAt(account, st, now) {
   if (!account.enabled || st?.needsLogin)
@@ -57657,10 +57696,8 @@ function route(input) {
   const sticky = current ? available.find((a) => a.id === current) : undefined;
   if (sticky)
     return { kind: "account", account: sticky };
-  if (available.length > 0) {
-    const best = [...available].sort((a, b) => headroom(state.accounts[b.id], now) - headroom(state.accounts[a.id], now) || a.order - b.order)[0];
-    return { kind: "account", account: best };
-  }
+  if (available.length > 0)
+    return { kind: "account", account: best(available, state, now) };
   const times = candidates.map((a) => nextAvailableAt(a, state.accounts[a.id], now)).filter((t) => t !== null);
   return { kind: "none", retryAt: times.length ? Math.min(...times) : null };
 }
@@ -57674,6 +57711,10 @@ function setMigrationHook(fn) {
 var usageFreshener = null;
 function setUsageFreshener(fn) {
   usageFreshener = fn;
+}
+var warmUp = null;
+function setWarmUp(fn) {
+  warmUp = fn;
 }
 function withAccountDir(req, configDir) {
   const headers = new Headers(req.headers);
@@ -57787,10 +57828,20 @@ async function handlePoolChat(req, body, handle, dataDir = poolDataDir()) {
   }
   if (enabled.length === 0)
     return badAccount("pool");
+  const warmOthers = (servingId) => {
+    if (!warmUp || !warmUpEnabled(file))
+      return;
+    try {
+      warmUp(enabled, dataDir, servingId);
+    } catch (err) {
+      log.warn("[claude-pool] warm-up failed", err instanceof Error ? err.message : err);
+    }
+  };
   const sessionKey = req.headers.get(SESSION_HEADER) ?? undefined;
   const parked = sessionKey ? findBridgeByConversation(sessionKey) : undefined;
   if (parked) {
     touch(dataDir, sessionKey, Date.now());
+    warmOthers(findByConfigDir(file, parked.configDir)?.id);
     return trackActivity(await handle(withAccountDir(req, parked.configDir ?? defaultConfigDir()), body), dataDir, sessionKey);
   }
   const kind = req.headers.get(KIND_HEADER);
@@ -57809,8 +57860,9 @@ async function handlePoolChat(req, body, handle, dataDir = poolDataDir()) {
     }
   }
   if (usageFreshener) {
+    const picking = !previous || !isAvailable(previous, readState2(dataDir).accounts[previous.id], Date.now());
     try {
-      await usageFreshener(enabled, dataDir, !previous);
+      await usageFreshener(enabled, dataDir, picking);
     } catch {}
   }
   for (let attempt = 0;attempt < enabled.length; attempt++) {
@@ -57823,6 +57875,8 @@ async function handlePoolChat(req, body, handle, dataDir = poolDataDir()) {
       return exhausted(enabled, state);
     }
     const account = choice.account;
+    if (tried.size === 0)
+      warmOthers(account.id);
     if (sessionKey && primary) {
       if (previous && previous.id !== account.id && migrationHook) {
         try {
@@ -58079,7 +58133,7 @@ function accountsToFreshen(accounts, state, now, opts) {
     const stale = wins.some((w) => now - w.updatedAt > STALE_USAGE_MS);
     if (!stale)
       return false;
-    if (opts.newConversation)
+    if (opts.picking)
       return true;
     return wins.some((w) => (w.resetsAt === null || w.resetsAt > now) && w.usedPercent >= NEAR_FULL_PERCENT);
   });
@@ -58091,9 +58145,9 @@ var READ_TIMEOUT_MS = 5000;
 function makeUsageFreshener(deps = {}, budgetMs = FRESHEN_BUDGET_MS) {
   const lastAttempt = new Map;
   const inFlight = new Map;
-  return async (accounts, dataDir, newConversation) => {
+  return async (accounts, dataDir, picking) => {
     const now = (deps.now ?? Date.now)();
-    const due = accountsToFreshen(accounts, readState2(dataDir), now, { newConversation }).filter((a) => inFlight.has(a.id) || now - (lastAttempt.get(a.id) ?? -Infinity) > STALE_USAGE_MS);
+    const due = accountsToFreshen(accounts, readState2(dataDir), now, { picking }).filter((a) => inFlight.has(a.id) || now - (lastAttempt.get(a.id) ?? -Infinity) > STALE_USAGE_MS);
     if (due.length === 0)
       return;
     const waits = due.map((a) => {
@@ -58119,6 +58173,116 @@ function makeUsageFreshener(deps = {}, budgetMs = FRESHEN_BUDGET_MS) {
 }
 function installUsageFreshener() {
   setUsageFreshener(process.env.CLAUDE_POOL_USAGE_REFRESH === "off" ? null : makeUsageFreshener());
+}
+
+// plugin/src/warm-up.ts
+import { tmpdir } from "node:os";
+var WARM_UP_RETRY_MS = 10 * 60000;
+var FIVE_HOURS_MS2 = 5 * 3600000;
+var RUN_TIMEOUT_MS = 60000;
+var ARGS = [
+  "-p",
+  "Reply with OK",
+  "--model",
+  "haiku",
+  "--system-prompt",
+  "Reply with OK.",
+  "--tools",
+  "",
+  "--setting-sources",
+  "",
+  "--strict-mcp-config",
+  "--no-session-persistence",
+  "--output-format",
+  "stream-json",
+  "--verbose"
+];
+var toMs = (v) => typeof v === "number" && Number.isFinite(v) ? v > 1000000000000 ? v : v * 1000 : null;
+function parseWarmUpOutput(stdout) {
+  const out = { ok: false, windows: {}, limitedUntil: null };
+  for (const line of stdout.split(`
+`)) {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (msg?.type === "result")
+      out.ok = msg.is_error === false;
+    if (msg?.type !== "rate_limit_event")
+      continue;
+    const info = msg.rate_limit_info ?? {};
+    for (const name of ["five_hour", "seven_day"]) {
+      const w = info.unifiedWindows?.[name] ?? (info.rateLimitType === name ? info : undefined);
+      if (typeof w?.utilization === "number")
+        out.windows[name] = { usedPercent: fractionToPercent(w.utilization), resetsAt: toMs(w.resetsAt) };
+    }
+    if (info.status === "rejected")
+      out.limitedUntil = toMs(info.resetsAt);
+  }
+  return out;
+}
+function accountsToWarm(accounts, state, now, servingId) {
+  return accounts.filter((a) => {
+    const st = state.accounts[a.id];
+    if (a.id === servingId || !isAvailable(a, st, now))
+      return false;
+    return (st?.windows.five_hour?.resetsAt ?? 0) <= now && (st?.warmUpNextAt ?? 0) <= now;
+  });
+}
+function claudeRunner(cli = { resolve: resolveClaudeCli, probe: runCliProbe }) {
+  return async (configDir) => {
+    if (await checkSubscriptionAuth(isDefaultConfigDir(configDir) ? undefined : configDir))
+      return null;
+    const env = envForDir(configDir);
+    const bin = await cli.resolve(env);
+    if (!bin)
+      return null;
+    const result = await cli.probe(bin, ARGS, { env, cwd: tmpdir(), timeoutMs: RUN_TIMEOUT_MS });
+    return result.failed ? null : result.stdout;
+  };
+}
+async function warmOne(account, dataDir, run, clock) {
+  const result = parseWarmUpOutput(await run(account.configDir) ?? "");
+  const now = clock();
+  if (!readAccounts(dataDir).accounts.some((a) => a.id === account.id))
+    return;
+  updateState((s) => {
+    for (const [name, w] of Object.entries(result.windows))
+      recordWindow(s, account.id, name, { ...w, updatedAt: now });
+    if (result.ok) {
+      const reset = result.windows.five_hour?.resetsAt ?? 0;
+      accountState(s, account.id).warmUpNextAt = reset > now ? reset : now + FIVE_HOURS_MS2;
+    } else if (result.limitedUntil !== null) {
+      markLimited(s, account.id, result.limitedUntil);
+    }
+  }, dataDir);
+  if (result.ok)
+    log.info("[claude-pool] started the 5-hour window of an idle account", { account: account.id });
+  else
+    log.warn("[claude-pool] warm-up message did not go through", { account: account.id });
+}
+function makeWarmUp(deps = {}) {
+  const run = deps.run ?? claudeRunner();
+  const clock = deps.now ?? Date.now;
+  return (accounts, dataDir, servingId) => {
+    const now = clock();
+    if (accountsToWarm(accounts, readState2(dataDir), now, servingId).length === 0)
+      return;
+    let claimed = [];
+    updateState((s) => {
+      claimed = accountsToWarm(accounts, s, now, servingId);
+      for (const a of claimed)
+        accountState(s, a.id).warmUpNextAt = now + WARM_UP_RETRY_MS;
+    }, dataDir);
+    for (const a of claimed) {
+      warmOne(a, dataDir, run, clock).catch((err) => log.warn("[claude-pool] warm-up failed", { account: a.id, error: err instanceof Error ? err.message : String(err) }));
+    }
+  };
+}
+function installWarmUp() {
+  setWarmUp(process.env.CLAUDE_POOL_WARM_UP === "off" ? null : makeWarmUp());
 }
 
 // plugin/src/usage.ts
@@ -58459,6 +58623,7 @@ async function startProxy() {
   installPoolStateBridge();
   installTranscriptMigration();
   installUsageFreshener();
+  installWarmUp();
   if (REQUESTED_PROXY_PORT > 0) {
     const pinnedUrl = `http://127.0.0.1:${REQUESTED_PROXY_PORT}/v1`;
     if (await isProxyHealthyAt(pinnedUrl)) {

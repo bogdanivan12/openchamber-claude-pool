@@ -1,19 +1,12 @@
-import { buildClaudeCodeChildEnv } from "../../plugin/src/auth-env.ts";
+import { envForDir } from "../../plugin/src/auth-env.ts";
 import { interpretClaudeAuthStatus } from "../../plugin/src/detect.ts";
 import { resolveClaudeCli, runCliProbe } from "../../plugin/src/executable-path.ts";
-import { isDefaultConfigDir } from "../../shared/paths.ts";
 
 export type AuthInfo = { loggedIn: boolean; email: string | null; plan: string | null };
 
 const SIGNED_OUT: AuthInfo = { loggedIn: false, email: null, plan: null };
 
-/** Child env for a `claude` run against one config dir (API-key variables stripped). */
-export function envForDir(configDir: string): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...buildClaudeCodeChildEnv(process.env) };
-  if (isDefaultConfigDir(configDir)) delete env.CLAUDE_CONFIG_DIR;
-  else env.CLAUDE_CONFIG_DIR = configDir;
-  return env;
-}
+export { envForDir };
 
 async function defaultRun(configDir: string): Promise<string | null> {
   const env = envForDir(configDir);

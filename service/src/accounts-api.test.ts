@@ -34,6 +34,28 @@ describe("account api", () => {
     expect(n).toBe(1);
   });
 
+  it("warm-up is on by default and PUT /api/settings turns it off", async () => {
+    const { dataDir, call } = setup();
+    expect((await call("GET /api/accounts")).body.warmUp).toBe(true);
+    const out = await call("PUT /api/settings", { warmUp: false });
+    expect(out.status).toBe(200);
+    expect(out.body).toEqual({ warmUp: false });
+    expect((await call("GET /api/accounts")).body.warmUp).toBe(false);
+    expect(readAccounts(dataDir).warmUp).toBe(false);
+  });
+
+  it("refuses settings that are not a boolean warmUp", async () => {
+    const { call } = setup();
+    for (const body of [{ warmUp: "no" }, {}]) {
+      const out = await call("PUT /api/settings", body);
+      expect(out.status).toBe(400);
+      expect(out.body).toEqual({ error: "warmUp must be true or false" });
+    }
+    const array = await call("PUT /api/settings", [true]);
+    expect(array.status).toBe(400);
+    expect(array.body).toEqual({ error: "Expected a JSON object" });
+  });
+
   it("imports dirs with their email and plan, skipping duplicates", async () => {
     const { home, dataDir, call } = setup();
     const out: any = await call("POST /api/import", { configDirs: [join(home, ".claude"), join(home, ".claude-b"), join(home, ".claude")] });
@@ -293,8 +315,10 @@ describe("account api", () => {
     for (const body of bodies) expect(body).not.toContain(SECRET);
   });
 
-  it("has no settings route: the switch threshold is gone", () => {
-    expect(accountRoutes()["PUT /api/settings"]).toBeUndefined();
+  it("cannot set a switch threshold: the setting is gone", async () => {
+    const { dataDir, call } = setup();
+    await call("PUT /api/settings", { warmUp: true, threshold: 50 });
+    expect(readAccounts(dataDir).threshold).toBe(100);
   });
 
   it("answers 400 for a body that is not a JSON object, in every route that reads one", async () => {

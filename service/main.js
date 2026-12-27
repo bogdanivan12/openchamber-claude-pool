@@ -75,8 +75,50 @@ import { homedir as homedir4 } from "node:os";
 import { spawn } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { access, readdir as fsReaddir } from "node:fs/promises";
+import { homedir as homedir2 } from "node:os";
+import { dirname, join as join2 } from "node:path";
+
+// shared/paths.ts
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join, parse, relative, resolve, sep, isAbsolute } from "node:path";
+function poolDataDir(home = homedir()) {
+  const override = process.env.CLAUDE_POOL_HOME?.trim();
+  return override ? resolve(override) : join(home, ".claude-pool");
+}
+var accountsFile = (dataDir = poolDataDir()) => join(dataDir, "accounts.json");
+var stateFile = (dataDir = poolDataDir()) => join(dataDir, "state.json");
+var lockFile = (dataDir = poolDataDir()) => join(dataDir, "state.lock");
+var defaultConfigDir = (home = homedir()) => join(home, ".claude");
+var newAccountDir = (id, dataDir = poolDataDir()) => join(dataDir, "accounts", id);
+function normalizeDir(p, home = homedir()) {
+  let value = p.trim();
+  if (value === "~")
+    value = home;
+  else if (value.startsWith("~/") || value.startsWith("~\\"))
+    value = join(home, value.slice(2));
+  let out = resolve(value);
+  const root = parse(out).root;
+  while (out.length > root.length && (out.endsWith(sep) || out.endsWith("/")))
+    out = out.slice(0, -1);
+  return out;
+}
+function sameDir(a, b, home = homedir(), platform = process.platform) {
+  const x = normalizeDir(a, home);
+  const y = normalizeDir(b, home);
+  return platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
+var isDefaultConfigDir = (dir, home = homedir(), platform = process.platform) => sameDir(dir, defaultConfigDir(home), home, platform);
+function keychainService(configDir, home = homedir()) {
+  if (isDefaultConfigDir(configDir, home))
+    return "Claude Code-credentials";
+  const hash = createHash("sha256").update(normalizeDir(configDir, home)).digest("hex").slice(0, 8);
+  return `Claude Code-credentials-${hash}`;
+}
+function isInsidePoolAccounts(dir, dataDir = poolDataDir()) {
+  const rel = relative(join(dataDir, "accounts"), normalizeDir(dir));
+  return rel !== "" && !(rel === ".." || rel.startsWith(".." + sep)) && !isAbsolute(rel) && !rel.includes(sep);
+}
 
 // plugin/src/auth-env.ts
 var AUTH_OVERRIDE_ENV_KEYS = Object.freeze([
@@ -93,6 +135,14 @@ function buildClaudeCodeChildEnv(baseEnv = process.env) {
   if (!env.CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH?.trim()) {
     env.CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH = String(MCP_DESCRIPTION_LIMIT);
   }
+  return env;
+}
+function envForDir(configDir) {
+  const env = { ...buildClaudeCodeChildEnv(process.env) };
+  if (isDefaultConfigDir(configDir))
+    delete env.CLAUDE_CONFIG_DIR;
+  else
+    env.CLAUDE_CONFIG_DIR = configDir;
   return env;
 }
 
@@ -125,6 +175,7 @@ function runCliProbe(command, args, options) {
       const [file, argv] = cliInvocation(command, args);
       child = spawn(file, argv, {
         env: options.env,
+        cwd: options.cwd,
         windowsHide: true,
         stdio: ["ignore", "pipe", "ignore"]
       });
@@ -168,8 +219,8 @@ async function resolveWindowsClaudePath(candidate) {
     return candidate;
   if (!/\.(cmd|bat)$/i.test(candidate))
     return null;
-  const pkg = join(dirname(candidate), "node_modules", "@anthropic-ai", "claude-code");
-  for (const target of [join(pkg, "bin", "claude.exe"), join(pkg, "cli.js")]) {
+  const pkg = join2(dirname(candidate), "node_modules", "@anthropic-ai", "claude-code");
+  for (const target of [join2(pkg, "bin", "claude.exe"), join2(pkg, "cli.js")]) {
     if (await isExecutableFile(target))
       return target;
   }
@@ -187,28 +238,28 @@ async function defaultNpmPrefix() {
 async function versionedCandidates(root, suffix, readdir) {
   try {
     const versions = (await readdir(root)).sort().reverse();
-    return versions.map((version) => join(root, version, ...suffix, "claude"));
+    return versions.map((version) => join2(root, version, ...suffix, "claude"));
   } catch {
     return [];
   }
 }
 async function knownClaudeLocations(env, deps = {}) {
   const platform = deps.platform ?? process.platform;
-  const home = typeof env.HOME === "string" && env.HOME ? env.HOME : homedir();
+  const home = typeof env.HOME === "string" && env.HOME ? env.HOME : homedir2();
   if (platform === "win32") {
-    const appData = typeof env.APPDATA === "string" && env.APPDATA ? env.APPDATA : join(home, "AppData", "Roaming");
+    const appData = typeof env.APPDATA === "string" && env.APPDATA ? env.APPDATA : join2(home, "AppData", "Roaming");
     return [
-      join(home, ".local", "bin", "claude.exe"),
-      join(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"),
-      join(appData, "npm", "claude.cmd")
+      join2(home, ".local", "bin", "claude.exe"),
+      join2(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"),
+      join2(appData, "npm", "claude.cmd")
     ];
   }
   const readdir = deps.readdir ?? ((dir) => fsReaddir(dir));
-  const candidates = [join(home, ".local", "bin", "claude")];
+  const candidates = [join2(home, ".local", "bin", "claude")];
   const dir = await (deps.npmPrefix ?? defaultNpmPrefix)();
   if (dir)
-    candidates.push(join(dir, "bin", "claude"));
-  candidates.push(join("/opt/homebrew", "bin", "claude"), join("/usr/local", "bin", "claude"), join(home, ".claude", "local", "claude"), join(home, ".bun", "bin", "claude"), join(home, ".npm-global", "bin", "claude"), join(home, ".volta", "bin", "claude"), ...await versionedCandidates(join(home, ".nvm", "versions", "node"), ["bin"], readdir), ...await versionedCandidates(join(home, ".local", "share", "fnm", "node-versions"), ["installation", "bin"], readdir));
+    candidates.push(join2(dir, "bin", "claude"));
+  candidates.push(join2("/opt/homebrew", "bin", "claude"), join2("/usr/local", "bin", "claude"), join2(home, ".claude", "local", "claude"), join2(home, ".bun", "bin", "claude"), join2(home, ".npm-global", "bin", "claude"), join2(home, ".volta", "bin", "claude"), ...await versionedCandidates(join2(home, ".nvm", "versions", "node"), ["bin"], readdir), ...await versionedCandidates(join2(home, ".local", "share", "fnm", "node-versions"), ["installation", "bin"], readdir));
   return candidates;
 }
 async function findBinaryOnPath(name, env = process.env) {
@@ -5165,7 +5216,7 @@ var ZodRealError = /* @__PURE__ */ $constructor("ZodError", initializer2, undefi
 });
 
 // node_modules/zod/v4/classic/parse.js
-var parse2 = /* @__PURE__ */ _parse(ZodRealError);
+var parse3 = /* @__PURE__ */ _parse(ZodRealError);
 var parseAsync = /* @__PURE__ */ _parseAsync(ZodRealError);
 var safeParse = /* @__PURE__ */ _safeParse(ZodRealError);
 var safeParseAsync = /* @__PURE__ */ _safeParseAsync(ZodRealError);
@@ -5301,7 +5352,7 @@ var ZodType = /* @__PURE__ */ $constructor("ZodType", (inst, def) => {
     own(this, "~standard", value);
   },
   parse: function _parse(data, params) {
-    return parse2(this, data, params, { callee: _parse });
+    return parse3(this, data, params, { callee: _parse });
   },
   parseAsync: async function _parseAsync(data, params) {
     return await parseAsync(this, data, params, { callee: _parseAsync });
@@ -6074,48 +6125,6 @@ function refine(fn, _params = {}) {
 function superRefine(fn, params) {
   return _superRefine(fn, params);
 }
-// shared/paths.ts
-import { createHash } from "node:crypto";
-import { homedir as homedir2 } from "node:os";
-import { join as join2, parse as parse3, relative, resolve, sep, isAbsolute } from "node:path";
-function poolDataDir(home = homedir2()) {
-  const override = process.env.CLAUDE_POOL_HOME?.trim();
-  return override ? resolve(override) : join2(home, ".claude-pool");
-}
-var accountsFile = (dataDir = poolDataDir()) => join2(dataDir, "accounts.json");
-var stateFile = (dataDir = poolDataDir()) => join2(dataDir, "state.json");
-var lockFile = (dataDir = poolDataDir()) => join2(dataDir, "state.lock");
-var defaultConfigDir = (home = homedir2()) => join2(home, ".claude");
-var newAccountDir = (id, dataDir = poolDataDir()) => join2(dataDir, "accounts", id);
-function normalizeDir(p, home = homedir2()) {
-  let value = p.trim();
-  if (value === "~")
-    value = home;
-  else if (value.startsWith("~/") || value.startsWith("~\\"))
-    value = join2(home, value.slice(2));
-  let out = resolve(value);
-  const root = parse3(out).root;
-  while (out.length > root.length && (out.endsWith(sep) || out.endsWith("/")))
-    out = out.slice(0, -1);
-  return out;
-}
-function sameDir(a, b, home = homedir2(), platform = process.platform) {
-  const x = normalizeDir(a, home);
-  const y = normalizeDir(b, home);
-  return platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
-}
-var isDefaultConfigDir = (dir, home = homedir2(), platform = process.platform) => sameDir(dir, defaultConfigDir(home), home, platform);
-function keychainService(configDir, home = homedir2()) {
-  if (isDefaultConfigDir(configDir, home))
-    return "Claude Code-credentials";
-  const hash = createHash("sha256").update(normalizeDir(configDir, home)).digest("hex").slice(0, 8);
-  return `Claude Code-credentials-${hash}`;
-}
-function isInsidePoolAccounts(dir, dataDir = poolDataDir()) {
-  const rel = relative(join2(dataDir, "accounts"), normalizeDir(dir));
-  return rel !== "" && !(rel === ".." || rel.startsWith(".." + sep)) && !isAbsolute(rel) && !rel.includes(sep);
-}
-
 // shared/store-io.ts
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname as dirname2 } from "node:path";
@@ -6216,7 +6225,7 @@ function withLock(lockPath, fn, opts = {}) {
 
 // shared/accounts.ts
 var LEGACY_THRESHOLD = 100;
-var accountSchema = object({
+var accountShape = {
   id: string2().regex(/^[0-9a-f]{6}$/),
   label: string2().trim().min(1).max(40),
   configDir: string2().min(1),
@@ -6224,12 +6233,15 @@ var accountSchema = object({
   enabled: boolean2(),
   email: string2().optional(),
   plan: string2().optional()
-});
-var fileSchema = object({
+};
+var accountSchema = looseObject(accountShape);
+var fileShape = {
   version: literal(1),
   accounts: array(accountSchema),
-  threshold: number2().optional()
-});
+  threshold: number2().optional(),
+  warmUp: boolean2().optional()
+};
+var fileSchema = looseObject(fileShape);
 var emptyAccounts = () => ({ version: 1, accounts: [], threshold: LEGACY_THRESHOLD });
 
 class CorruptError extends Error {
@@ -6339,6 +6351,7 @@ function newAccountId(taken) {
       return id;
   }
 }
+var warmUpEnabled = (file) => file.warmUp !== false;
 var enabledAccounts = (file) => file.accounts.filter((a) => a.enabled).sort((a, b) => a.order - b.order);
 
 // shared/creds.ts
@@ -6399,7 +6412,8 @@ async function readCredential(configDir, deps = {}) {
 
 // shared/router.ts
 var FULL_PERCENT = 100;
-var liveWindows = (st, now) => Object.values(st?.windows ?? {}).filter((w) => !!w && (w.resetsAt === null || w.resetsAt > now));
+var live = (w, now) => w && (w.resetsAt === null || w.resetsAt > now) ? w : undefined;
+var liveWindows = (st, now) => Object.values(st?.windows ?? {}).filter((w) => !!live(w, now));
 function isAvailable(account, st, now) {
   if (!account.enabled || st?.needsLogin)
     return false;
@@ -6407,8 +6421,32 @@ function isAvailable(account, st, now) {
     return false;
   return liveWindows(st, now).every((w) => w.usedPercent < FULL_PERCENT);
 }
-function headroom(st, now) {
-  return Math.min(FULL_PERCENT, ...liveWindows(st, now).map((w) => FULL_PERCENT - w.usedPercent));
+var HOUR_MS = 3600000;
+var WEEK_HOURS = 7 * 24;
+var FIVE_HOURS_MS = 5 * HOUR_MS;
+var URGENCY_TIE = 0.9;
+var RESET_TIE_MS = 10 * 60000;
+function weeklyUrgency(st, now) {
+  const w = live(st?.windows.seven_day, now);
+  const left = FULL_PERCENT - (w?.usedPercent ?? 0);
+  const hours = w?.resetsAt != null ? Math.max(1, (w.resetsAt - now) / HOUR_MS) : WEEK_HOURS;
+  return left / hours;
+}
+function best(available, state, now) {
+  const rows = available.map((account) => {
+    const st = state.accounts[account.id];
+    const five = live(st?.windows.five_hour, now);
+    return {
+      account,
+      urgency: weeklyUrgency(st, now),
+      resetsAt: five?.resetsAt ?? now + FIVE_HOURS_MS,
+      used: five?.usedPercent ?? 0
+    };
+  });
+  const top = Math.max(...rows.map((r) => r.urgency));
+  const urgent = rows.filter((r) => r.urgency >= top * URGENCY_TIE);
+  const soonest = Math.min(...urgent.map((r) => r.resetsAt));
+  return urgent.filter((r) => r.resetsAt - soonest <= RESET_TIE_MS).sort((a, b) => a.used - b.used || a.account.order - b.account.order)[0].account;
 }
 function nextAvailableAt(account, st, now) {
   if (!account.enabled || st?.needsLogin)
@@ -6432,10 +6470,8 @@ function route(input) {
   const sticky = current ? available.find((a) => a.id === current) : undefined;
   if (sticky)
     return { kind: "account", account: sticky };
-  if (available.length > 0) {
-    const best = [...available].sort((a, b) => headroom(state.accounts[b.id], now) - headroom(state.accounts[a.id], now) || a.order - b.order)[0];
-    return { kind: "account", account: best };
-  }
+  if (available.length > 0)
+    return { kind: "account", account: best(available, state, now) };
   const times = candidates.map((a) => nextAvailableAt(a, state.accounts[a.id], now)).filter((t) => t !== null);
   return { kind: "none", retryAt: times.length ? Math.min(...times) : null };
 }
@@ -6448,7 +6484,8 @@ var accountSchema2 = looseObject({
   windows: object({ five_hour: windowSchema.optional(), seven_day: windowSchema.optional() }),
   limitedUntil: number2().nullable(),
   needsLogin: boolean2(),
-  usageCooldownUntil: number2().optional()
+  usageCooldownUntil: number2().optional(),
+  warmUpNextAt: number2().optional()
 });
 var stateSchema = looseObject({
   version: literal(1),
@@ -6544,14 +6581,6 @@ var subscriptionChecks = new Map;
 
 // service/src/auth-status.ts
 var SIGNED_OUT = { loggedIn: false, email: null, plan: null };
-function envForDir(configDir) {
-  const env = { ...buildClaudeCodeChildEnv(process.env) };
-  if (isDefaultConfigDir(configDir))
-    delete env.CLAUDE_CONFIG_DIR;
-  else
-    env.CLAUDE_CONFIG_DIR = configDir;
-  return env;
-}
 async function defaultRun(configDir) {
   const env = envForDir(configDir);
   const bin = await resolveClaudeCli(env);
@@ -6672,6 +6701,7 @@ function accountRoutes(deps = {}) {
         status: 200,
         body: {
           cliFound: found,
+          warmUp: warmUpEnabled(file),
           recoveredBackup: existsSync3(`${accountsFile(dataDir)}.bak`),
           accounts: [...file.accounts].sort((a, b) => a.order - b.order).map((a) => ({
             ...a,
@@ -6744,6 +6774,17 @@ function accountRoutes(deps = {}) {
         }
       }
       return { status: 200, body: { added, skipped } };
+    },
+    "PUT /api/settings": (r) => {
+      const body = bodyObject(r);
+      if (!body)
+        return NOT_OBJECT;
+      const { warmUp } = body;
+      if (typeof warmUp !== "boolean")
+        return bad("warmUp must be true or false");
+      return { status: 200, body: { warmUp: warmUpEnabled(updateAccounts((f) => {
+        f.warmUp = warmUp;
+      }, dataDir)) } };
     },
     "PATCH /api/accounts/:id": (r) => {
       const id = r.query.get("id");
@@ -7225,7 +7266,10 @@ function loginRoutes(deps = {}) {
       }
       let warning;
       try {
-        saveState((s) => setNeedsLogin(s, p.id, false), dataDir);
+        saveState((s) => {
+          setNeedsLogin(s, p.id, false);
+          delete accountState(s, p.id).warmUpNextAt;
+        }, dataDir);
       } catch (err) {
         warning = err instanceof Error ? err.message : "Could not clear the sign-in warning.";
       }

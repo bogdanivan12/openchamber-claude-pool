@@ -273,6 +273,23 @@ describe("panel smoke test (happy-dom, fake service)", () => {
     expect(text(root)).not.toContain("Switch accounts at");
   });
 
+  it("the warm-up switch is on by default and turning it off saves the setting", async () => {
+    svc.accounts = [account("a1", "work")];
+    await open();
+    const warmUp = () => Array.from(root.querySelectorAll("[role=switch]")).find((s) => s.textContent?.includes("Start 5-hour windows early")) as HTMLElement;
+    expect(text(root)).toContain("It adds no weekly quota.");
+    expect(warmUp().getAttribute("aria-checked")).toBe("true");
+    warmUp().click();
+    await settle();
+    expect(svc.find("PUT", "/api/settings").map((r) => r.body)).toEqual([{ warmUp: false }]);
+    expect(warmUp().getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("hides the warm-up setting while there are no accounts", async () => {
+    await open();
+    expect(text(root)).not.toContain("Start 5-hour windows early");
+  });
+
   it("enabling toggle, reorder and refresh hit the API", async () => {
     svc.accounts = [account("a1", "work"), account("a2", "home")];
     await open();

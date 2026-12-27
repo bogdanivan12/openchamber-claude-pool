@@ -2013,6 +2013,7 @@ async function call(host, method, path, body, query) {
 var id = encodeURIComponent;
 var api = (host) => ({
   list: () => call(host, "GET", "/api/accounts"),
+  settings: (p) => call(host, "PUT", "/api/settings", p),
   candidates: () => call(host, "GET", "/api/import-candidates"),
   import: (configDirs) => call(host, "POST", "/api/import", { configDirs }),
   patch: (accountId, p) => call(host, "PATCH", `/api/accounts/${id(accountId)}`, p),

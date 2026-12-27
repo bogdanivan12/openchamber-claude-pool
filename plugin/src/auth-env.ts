@@ -2,6 +2,7 @@
  * Subscription-only child env for Claude Code (from OpenChamber harness).
  * Never log env values — this module only returns sanitized copies.
  */
+import { isDefaultConfigDir } from "../../shared/paths.ts";
 
 /** Credential overrides removed so Claude Code uses its own login store. */
 export const AUTH_OVERRIDE_ENV_KEYS = Object.freeze([
@@ -33,5 +34,13 @@ export function buildClaudeCodeChildEnv(
   if (!env.CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH?.trim()) {
     env.CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH = String(MCP_DESCRIPTION_LIMIT);
   }
+  return env;
+}
+
+/** Child env for a `claude` run against one config dir (API-key variables stripped). */
+export function envForDir(configDir: string): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...buildClaudeCodeChildEnv(process.env) };
+  if (isDefaultConfigDir(configDir)) delete env.CLAUDE_CONFIG_DIR;
+  else env.CLAUDE_CONFIG_DIR = configDir;
   return env;
 }

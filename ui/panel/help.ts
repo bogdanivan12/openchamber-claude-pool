@@ -5,7 +5,7 @@ import { el } from "./views.ts";
 export type Faq = { q: string; a: string[] };
 export type FaqGroup = { title: string; items: Faq[] };
 
-/** User-facing documentation. Keep it in step with shared/router.ts and plugin/src/pool-proxy.ts. */
+/** User-facing documentation. Keep it in step with shared/router.ts, plugin/src/pool-proxy.ts and plugin/src/warm-up.ts. */
 export const INTRO =
   "Claude Pool lets OpenChamber use several Claude subscriptions. Pick the Claude Pool provider and it chooses an account for you; pick “Claude · name” and it always uses that one account.";
 
@@ -17,15 +17,24 @@ export const FAQ: FaqGroup[] = [
         q: "Which account does a new chat start on?",
         a: [
           "An account counts as available when it is switched on (“In pool”), signed in, not at a limit, and below 100% in both its 5-hour and 7-day windows.",
-          "Among the available accounts a new chat gets the one with the most room left, counted on its fuller window (5-hour or weekly). A tie goes to the account higher in the list (reorder with Move up / Move down in the account’s ⋯ menu).",
+          "Among the available accounts, a new chat gets the one whose weekly allowance is expiring fastest: the share left divided by the hours until its weekly reset. What is unused at the reset is lost, so 30% left with a day to go is used before 40% left with six days to go.",
+          "When two accounts are about equal (within 10%), the one whose 5-hour window resets sooner wins (resets within 10 minutes of each other count as the same), then the one with more 5-hour room, then the one higher in the list (reorder with Move up / Move down in the account’s ⋯ menu).",
           "The account marked “Next for new chats” is the one a new chat would get right now.",
         ],
       },
       {
         q: "When does a running chat move to another account?",
         a: [
-          "Never without a reason. A chat stays on its account, which keeps Claude's prompt cache warm and is cheaper, until that account is full or hits a limit.",
+          "Never without a reason. A chat stays on its account, which keeps Claude's prompt cache warm and is cheaper, until that account is full or hits a limit. The next account is chosen by the same rule as for a new chat.",
           "The check happens when you send a message, not in the middle of an answer that is already streaming.",
+        ],
+      },
+      {
+        q: "What does “Start 5-hour windows early” do?",
+        a: [
+          "An account's 5-hour window starts at its first message and resets five hours later. If the pool only reached your second account after two hours, it would also reset two hours later.",
+          "So when you send a Claude Pool message, every other available account with no 5-hour window running gets one tiny Haiku message (under 1,000 tokens), without delaying yours. It is sent only when you use the pool, never on a timer, and at most once per window; a failed one is retried after 10 minutes at the earliest.",
+          "It adds no weekly allowance; it only makes the 5-hour resets come sooner. It is on by default and can be switched off under the account list.",
         ],
       },
       {
@@ -85,7 +94,7 @@ export const FAQ: FaqGroup[] = [
       {
         q: "Where do the usage numbers come from, and how fresh are they?",
         a: [
-          "From Anthropic's usage endpoint, read with each account's own login, plus the rate-limit information Claude sends during chats. They refresh when you open this panel or press Refresh (at most every 45 seconds), and before a Claude Pool message picks an account when the numbers are more than 2 minutes old and the account is close to full (or the chat is new). That check waits at most 1.5 seconds; a slower answer is used for the next message. Nothing polls in the background and no daemon is left running.",
+          "From Anthropic's usage endpoint, read with each account's own login, plus the rate-limit information Claude sends during chats. They refresh when you open this panel or press Refresh (at most every 45 seconds), and before a Claude Pool message picks an account when the numbers are more than 2 minutes old and the account is close to full (or the chat is new or has to move). That check waits at most 1.5 seconds; a slower answer is used for the next message. Nothing polls in the background and no daemon is left running.",
         ],
       },
       {
@@ -104,7 +113,7 @@ export const FAQ: FaqGroup[] = [
         q: "Is this safe for my login?",
         a: [
           "The extension only reads the login Claude Code stored on your computer. It never writes or refreshes tokens, never logs them, and signing in is done by the Claude CLI itself.",
-          "Anthropic's terms say plan limits assume ordinary individual use, and there are reports of accounts suspended for automatic rotation across several subscriptions. Decide whether the pool fits how you use your accounts. Per-account providers work without the pool.",
+          "Anthropic's terms say plan limits assume ordinary individual use, and there are reports of accounts suspended for automatic rotation across several subscriptions. Decide whether the pool fits how you use your accounts. Per-account providers work without the pool. “Start 5-hour windows early” sends an automatic message from each idle account, which makes using several accounts easier to notice; switch it off if you prefer.",
         ],
       },
     ],
