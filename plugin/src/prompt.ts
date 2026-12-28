@@ -4,6 +4,81 @@
  */
 import { createHash } from "node:crypto";
 import { currentHost } from "./host.js";
+import {
+  maybeDownscaleBase64Image,
+  maybeDownscaleBase64ImageAsync,
+} from "./image-resize.js";
+
+export type ConvertMediaOptions = {
+  /** Whether to synchronously downscale base64 images during conversion. Defaults to true. */
+  resize?: boolean;
+};
+
+function maybeResizeSync(
+  data: string,
+  mediaType: string,
+  resize: boolean,
+): { data: string; mediaType: string } {
+  return resize ? maybeDownscaleBase64Image(data, mediaType) : { data, mediaType };
+}
+
+/** Downscale base64 image blocks asynchronously in place (returns a new array). */
+export async function downscaleAnthropicBlocksAsync(
+  blocks: AnthropicContentBlock[],
+): Promise<AnthropicContentBlock[]> {
+  return Promise.all(
+    blocks.map(async (block) => {
+      if (block.type !== "image" || block.source.type !== "base64") return block;
+      const resized = await maybeDownscaleBase64ImageAsync(
+        block.source.data,
+        block.source.media_type,
+      );
+      if (resized.data === block.source.data && resized.mediaType === block.source.media_type) {
+        return block;
+      }
+      return {
+        type: "image" as const,
+        source: {
+          type: "base64" as const,
+          media_type: resized.mediaType,
+          data: resized.data,
+        },
+      };
+    }),
+  );
+}
+
+/** Downscale base64 image blocks inside an MCP tool result asynchronously. */
+export async function downscaleMcpContentAsync(
+  blocks: McpToolResultContent[],
+): Promise<McpToolResultContent[]> {
+  return Promise.all(
+    blocks.map(async (block) => {
+      if (block.type !== "image") return block;
+      const resized = await maybeDownscaleBase64ImageAsync(block.data, block.mimeType);
+      if (resized.data === block.data && resized.mediaType === block.mimeType) return block;
+      return {
+        type: "image" as const,
+        data: resized.data,
+        mimeType: resized.mediaType,
+      };
+    }),
+  );
+}
+
+/** Downscale base64 image blocks inside a prompt asynchronously. */
+export async function downscaleSdkPromptAsync(
+  prompt: string | SdkUserPrompt,
+): Promise<string | SdkUserPrompt> {
+  if (typeof prompt === "string" || !Array.isArray(prompt.message.content)) return prompt;
+  return {
+    ...prompt,
+    message: {
+      ...prompt.message,
+      content: await downscaleAnthropicBlocksAsync(prompt.message.content),
+    },
+  };
+}
 
 export type AnthropicContentBlock =
   | { type: "text"; text: string }
@@ -70,16 +145,18 @@ function pushText(blocks: AnthropicContentBlock[], text: string): void {
 function pushDataUrl(
   blocks: AnthropicContentBlock[],
   url: string,
+  resize = true,
 ): boolean {
   const parsed = parseDataUrl(url);
   if (!parsed) return false;
   if (mediaLooksLikeImage(parsed.mediaType)) {
+    const resized = maybeResizeSync(parsed.data, parsed.mediaType, resize);
     blocks.push({
       type: "image",
       source: {
         type: "base64",
-        media_type: parsed.mediaType,
-        data: parsed.data,
+        media_type: resized.mediaType,
+        data: resized.data,
       },
     });
     return true;
@@ -126,7 +203,11 @@ function pushRemoteUrl(
   });
 }
 
-function convertPart(part: unknown, blocks: AnthropicContentBlock[]): void {
+function convertPart(
+  part: unknown,
+  blocks: AnthropicContentBlock[],
+  resize = true,
+): void {
   if (!part || typeof part !== "object") return;
   const p = part as Record<string, unknown>;
   const type = typeof p.type === "string" ? p.type : "";
@@ -147,7 +228,7 @@ function convertPart(part: unknown, blocks: AnthropicContentBlock[]): void {
           ? (imageUrl as { url: string }).url
           : null;
     if (!url) return;
-    if (pushDataUrl(blocks, url)) return;
+    if (pushDataUrl(blocks, url, resize)) return;
     if (isHttpUrl(url)) pushRemoteUrl(blocks, url);
     return;
   }
@@ -168,47 +249,52 @@ function convertPart(part: unknown, blocks: AnthropicContentBlock[]): void {
     if (source && typeof source === "object") {
       const s = source as Record<string, unknown>;
       if (s.type === "base64" && typeof s.data === "string") {
+        const resized = maybeResizeSync(
+          s.data,
+          typeof s.media_type === "string" ? s.media_type : mediaType,
+          resize,
+        );
         blocks.push({
           type: "image",
           source: {
             type: "base64",
-            media_type:
-              typeof s.media_type === "string" ? s.media_type : mediaType,
-            data: s.data,
+            media_type: resized.mediaType,
+            data: resized.data,
           },
         });
         return;
       }
       if (s.type === "url" && typeof s.url === "string") {
-        if (pushDataUrl(blocks, s.url)) return;
+        if (pushDataUrl(blocks, s.url, resize)) return;
         if (isHttpUrl(s.url)) pushRemoteUrl(blocks, s.url, mediaType);
         return;
       }
     }
     const image = p.image;
     if (typeof image === "string") {
-      if (pushDataUrl(blocks, image)) return;
+      if (pushDataUrl(blocks, image, resize)) return;
       if (isHttpUrl(image)) {
         pushRemoteUrl(blocks, image, mediaType);
         return;
       }
       // Bare base64 payload
+      const resized = maybeResizeSync(image, mediaType, resize);
       blocks.push({
         type: "image",
-        source: { type: "base64", media_type: mediaType, data: image },
+        source: { type: "base64", media_type: resized.mediaType, data: resized.data },
       });
       return;
     }
     if (image instanceof URL) {
       const href = image.toString();
-      if (pushDataUrl(blocks, href)) return;
+      if (pushDataUrl(blocks, href, resize)) return;
       if (isHttpUrl(href)) pushRemoteUrl(blocks, href, mediaType);
       return;
     }
     if (image && typeof image === "object" && "url" in image) {
       const url = (image as { url?: unknown }).url;
       if (typeof url === "string") {
-        if (pushDataUrl(blocks, url)) return;
+        if (pushDataUrl(blocks, url, resize)) return;
         if (isHttpUrl(url)) pushRemoteUrl(blocks, url, mediaType);
       }
     }
@@ -238,7 +324,7 @@ function convertPart(part: unknown, blocks: AnthropicContentBlock[]): void {
         return;
       }
       if (s.type === "url" && typeof s.url === "string") {
-        if (pushDataUrl(blocks, s.url)) return;
+        if (pushDataUrl(blocks, s.url, resize)) return;
         if (isHttpUrl(s.url)) pushRemoteUrl(blocks, s.url, mediaType);
         return;
       }
@@ -246,7 +332,7 @@ function convertPart(part: unknown, blocks: AnthropicContentBlock[]): void {
     const data = typeof p.data === "string" ? p.data : null;
     if (data) {
       if (/^data:/i.test(data)) {
-        pushDataUrl(blocks, data);
+        pushDataUrl(blocks, data, resize);
         return;
       }
       blocks.push({
@@ -267,14 +353,15 @@ function convertPart(part: unknown, blocks: AnthropicContentBlock[]): void {
     const mediaType =
       typeof p.media_type === "string" ? p.media_type : "image/png";
     if (url) {
-      if (pushDataUrl(blocks, url)) return;
+      if (pushDataUrl(blocks, url, resize)) return;
       if (isHttpUrl(url)) pushRemoteUrl(blocks, url, mediaType);
       return;
     }
     if (b64) {
+      const resized = maybeResizeSync(b64, mediaType, resize);
       blocks.push({
         type: "image",
-        source: { type: "base64", media_type: mediaType, data: b64 },
+        source: { type: "base64", media_type: resized.mediaType, data: resized.data },
       });
     }
     return;
@@ -322,7 +409,7 @@ function convertPart(part: unknown, blocks: AnthropicContentBlock[]): void {
               : "application/octet-stream";
 
     if (url) {
-      if (pushDataUrl(blocks, url)) return;
+      if (pushDataUrl(blocks, url, resize)) return;
       if (isHttpUrl(url)) {
         pushRemoteUrl(blocks, url, mediaType || name);
         return;
@@ -333,13 +420,14 @@ function convertPart(part: unknown, blocks: AnthropicContentBlock[]): void {
     if (data) {
       // data may still be a bare data-URL string without the file_data key
       if (/^data:/i.test(data)) {
-        pushDataUrl(blocks, data);
+        pushDataUrl(blocks, data, resize);
         return;
       }
       if (mediaLooksLikeImage(mediaType)) {
+        const resized = maybeResizeSync(data, mediaType, resize);
         blocks.push({
           type: "image",
-          source: { type: "base64", media_type: mediaType, data },
+          source: { type: "base64", media_type: resized.mediaType, data: resized.data },
         });
       } else {
         blocks.push({
@@ -365,24 +453,163 @@ function convertPart(part: unknown, blocks: AnthropicContentBlock[]): void {
 export const SYNTHETIC_TOOL_MEDIA_PROMPT = "Attached media from tool result:";
 
 /**
+ * Marker lines OpenCode emits alongside promoted tool-result media.
+ */
+const TOOL_MEDIA_LABEL_PREFIXES = [
+  "Image read successfully:",
+  "Document read successfully:",
+];
+
+const MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|pdf)$/i;
+const SYSTEM_UPDATE_BLOCK = /<system-update>[\s\S]*?<\/system-update>/g;
+
+function stripSystemUpdates(text: string): string {
+  return text.replace(SYSTEM_UPDATE_BLOCK, " ");
+}
+
+function addMediaPath(out: Set<string>, raw: string): void {
+  const cleaned = raw.trim().replace(/\s+\[[^\]]+\]$/, "").trim();
+  if (!cleaned || !MEDIA_EXT_RE.test(cleaned)) return;
+  out.add(cleaned);
+  const base = cleaned.split(/[\\/]/).pop();
+  if (base) out.add(base);
+}
+
+function extractPathsFromArgs(rawArgs: string, out: Set<string>): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawArgs);
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+  const obj = parsed as Record<string, unknown>;
+  for (const key of ["path", "filePath", "file_path"]) {
+    const value = obj[key];
+    if (typeof value === "string") addMediaPath(out, value);
+  }
+}
+
+function collectPrecedingToolStepPaths(
+  messages: Array<{
+    role?: string;
+    content?: unknown;
+    tool_calls?: Array<{ function?: { name?: string; arguments?: string } }>;
+  }>,
+  toolEndIndex: number,
+): Set<string> {
+  const paths = new Set<string>();
+  for (let j = toolEndIndex; j >= 0; j--) {
+    const m = messages[j];
+    if (m?.role === "tool") {
+      for (const line of extractTextContent(decodeToolMessageContent(m.content)).split(/\r?\n/)) {
+        const trimmed = line.trim();
+        for (const prefix of TOOL_MEDIA_LABEL_PREFIXES) {
+          if (trimmed.startsWith(prefix)) {
+            addMediaPath(paths, trimmed.slice(prefix.length));
+          }
+        }
+      }
+      continue;
+    }
+    if (m?.role === "assistant") {
+      for (const call of m.tool_calls ?? []) {
+        if (call?.function?.arguments) {
+          extractPathsFromArgs(call.function.arguments, paths);
+        }
+      }
+      break;
+    }
+    break;
+  }
+  return paths;
+}
+
+function isToolMediaLabelText(text: string, stepPaths: Set<string>): boolean {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  return lines.every((line) => {
+    if (line === SYNTHETIC_TOOL_MEDIA_PROMPT) return true;
+    if (TOOL_MEDIA_LABEL_PREFIXES.some((prefix) => line.startsWith(prefix))) return true;
+    // Match only an exact media path or basename from the preceding tool step
+    // (including names with spaces), never substrings or non-media paths.
+    return stepPaths.has(line);
+  });
+}
+
+/**
  * OpenCode 1.x labels promoted tool media with SYNTHETIC_TOOL_MEDIA_PROMPT.
- * OpenCode 2.x sends the media alone: a user message with no text right
- * after the tool results (openai-chat `flushAttachments`). Pass the previous
- * message so that shape is recognised too; a real user message always
- * carries text or follows something other than a tool result.
+ * OpenCode 2.x sends the media alone (or alongside `<system-update>` text)
+ * right after the tool results (openai-chat `flushAttachments`). Pass the
+ * previous message for the single-message check; prefer
+ * `isSyntheticToolMediaAt(messages, index)` when scanning a full history so
+ * path-labelled promoted images are recognised too.
  */
 export function isSyntheticToolMediaMessage(
   msg: { role?: string; content?: unknown },
   previous?: { role?: string; content?: unknown },
 ): boolean {
   if (msg?.role !== "user") return false;
-  const text = extractTextContent(msg.content).trim();
+  const text = stripSystemUpdates(extractTextContent(msg.content)).trim();
   if (text === SYNTHETIC_TOOL_MEDIA_PROMPT) return true;
   return (
     !text &&
     previous?.role === "tool" &&
     contentHasAttachments(msg.content)
   );
+}
+
+/**
+ * Label- and position-aware check for promoted tool-result media inside a full
+ * message history. Handles:
+ * - OpenCode 1.x SYNTHETIC_TOOL_MEDIA_PROMPT
+ * - OpenCode 2.x textless image/file messages directly after tool results
+ *   (including when OpenCode appends `<system-update>` text in the same message)
+ * - Promoted tool-media messages labelled only with exact media paths/names
+ *   from the preceding tool results or assistant tool_calls arguments
+ *
+ * Textless attachment messages are never chained past another user message
+ * because OpenCode 2.0.16 flushes all pending tool attachments into a single
+ * user message.
+ */
+export function isSyntheticToolMediaAt(
+  messages: Array<{
+    role?: string;
+    content?: unknown;
+    tool_calls?: Array<{ function?: { name?: string; arguments?: string } }>;
+  }>,
+  index: number,
+): boolean {
+  const msg = messages[index];
+  if (msg?.role !== "user") return false;
+  const text = stripSystemUpdates(extractTextContent(msg.content)).trim();
+  if (text === SYNTHETIC_TOOL_MEDIA_PROMPT) return true;
+  if (!contentHasAttachments(msg.content)) return false;
+
+  // Walk backwards past contiguous attachment user messages to find the
+  // preceding `tool` message, if any.
+  let j = index - 1;
+  while (j >= 0 && messages[j]?.role === "user") {
+    if (!contentHasAttachments(messages[j]!.content)) return false;
+    j--;
+  }
+  if (j < 0 || messages[j]?.role !== "tool") return false;
+  // Do not chain text-free user messages past another user message.
+  if (!text) return index === j + 1;
+
+  const stepPaths = collectPrecedingToolStepPaths(messages, j);
+  if (!isToolMediaLabelText(text, stepPaths)) return false;
+
+  // Every intervening user message must also be explicitly labelled tool media.
+  for (let k = j + 1; k < index; k++) {
+    const mid = messages[k]!;
+    const midText = stripSystemUpdates(extractTextContent(mid.content)).trim();
+    if (!isToolMediaLabelText(midText, stepPaths)) return false;
+  }
+  return true;
 }
 
 export function extractTextContent(content: unknown): string {
@@ -439,7 +666,7 @@ function fingerprintedUserMessages(
   const entries: Array<{ index: number; print: string }> = [];
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (msg?.role !== "user" || isSyntheticToolMediaMessage(msg, messages[i - 1])) continue;
+    if (msg?.role !== "user" || isSyntheticToolMediaAt(messages, i)) continue;
     const text = extractTextContent(msg.content)
       .replace(SYSTEM_REMINDER_BLOCK, " ")
       .replace(/\s+/g, " ")
@@ -469,14 +696,16 @@ export function contentHasAttachments(content: unknown): boolean {
 
 export function openaiContentToAnthropicBlocks(
   content: unknown,
+  options?: ConvertMediaOptions,
 ): AnthropicContentBlock[] {
   if (typeof content === "string") {
     const text = content.trim();
     return text ? [{ type: "text", text }] : [];
   }
   if (!Array.isArray(content)) return [];
+  const resize = options?.resize ?? true;
   const blocks: AnthropicContentBlock[] = [];
-  for (const part of content) convertPart(part, blocks);
+  for (const part of content) convertPart(part, blocks, resize);
   return blocks;
 }
 
@@ -499,9 +728,10 @@ export type McpToolResultContent =
  */
 export function openaiToolResultToMcpContent(
   content: unknown,
+  options?: ConvertMediaOptions,
 ): McpToolResultContent[] {
   const result: McpToolResultContent[] = [];
-  for (const block of openaiContentToAnthropicBlocks(content)) {
+  for (const block of openaiContentToAnthropicBlocks(content, options)) {
     if (block.type === "text") {
       result.push(block);
       continue;
@@ -607,7 +837,7 @@ function latestUserTurn(
       toolStep = true;
     } else if (
       msg?.role === "user" &&
-      !isSyntheticToolMediaMessage(msg, messages[i - 1])
+      !isSyntheticToolMediaAt(messages, i)
     ) {
       turn.unshift(i);
       if (toolStep) break;
@@ -622,9 +852,12 @@ function latestUserTurn(
  * a `file://` image), says so instead of going silent; a truly empty
  * message yields "".
  */
-function userMessagePrompt(content: unknown): string | AnthropicContentBlock[] {
+function userMessagePrompt(
+  content: unknown,
+  options?: ConvertMediaOptions,
+): string | AnthropicContentBlock[] {
   const blocks = contentHasAttachments(content)
-    ? openaiContentToAnthropicBlocks(content)
+    ? openaiContentToAnthropicBlocks(content, options)
     : [];
   if (blocks.length > 0) return blocks;
   const text = extractTextContent(content).trim();
@@ -648,9 +881,10 @@ function userMessagePrompt(content: unknown): string | AnthropicContentBlock[] {
  */
 export function latestUserPrompt(
   messages: Array<{ role?: string; content?: unknown }>,
+  options?: ConvertMediaOptions,
 ): string | SdkUserPrompt {
   const parts = latestUserTurn(messages)
-    .map((i) => userMessagePrompt(messages[i]!.content))
+    .map((i) => userMessagePrompt(messages[i]!.content, options))
     .filter((part) => part.length > 0);
   if (parts.every((part) => typeof part === "string")) {
     return parts.join("\n\n");
@@ -688,6 +922,7 @@ export function collectSteering(
  */
 export function collectSteeringMessages(
   messages: Array<{ role?: string; content?: unknown }>,
+  options?: ConvertMediaOptions,
 ): Array<{ key: string; blocks: McpToolResultContent[]; prompt: string | AnthropicContentBlock[] }> {
   let lastTool = -1;
   for (let i = 0; i < messages.length; i++) {
@@ -698,21 +933,25 @@ export function collectSteeringMessages(
   const occurrences = new Map<string, number>();
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (msg?.role !== "user" || isSyntheticToolMediaMessage(msg, messages[i - 1])) continue;
+    if (msg?.role !== "user" || isSyntheticToolMediaAt(messages, i)) continue;
     const identity = JSON.stringify(msg.content ?? null);
     const nth = occurrences.get(identity) ?? 0;
     occurrences.set(identity, nth + 1);
     if (i <= lastTool) continue;
-    const content = openaiToolResultToMcpContent(msg.content);
+    const content = openaiToolResultToMcpContent(msg.content, options);
     const hasText = content.some((b) => b.type === "text" && b.text.trim());
     if (hasText || content.some((b) => b.type !== "text")) {
-      out.push({ key: `${nth}:${identity}`, blocks: content, prompt: userMessagePrompt(msg.content) });
+      out.push({
+        key: `${nth}:${identity}`,
+        blocks: content,
+        prompt: userMessagePrompt(msg.content, options),
+      });
     }
   }
   return out;
 }
 
-function isSystemUpdate(text: string): boolean {
+export function isSystemUpdate(text: string): boolean {
   return text.startsWith("<system-update>") && text.endsWith("</system-update>");
 }
 
@@ -784,19 +1023,11 @@ export function answeredToolStepIndex(messages: ToolStepMessage[]): number | nul
   return null;
 }
 
-/**
- * Prompt for tool results no parked turn waits for (proxy restart, cancelled
- * or reaped park, superseded turn). The Claude process that made the calls
- * is gone, so the turn is rebuilt: the history before the step is transferred
- * as usual, and this prompt carries the step itself: the calls, their full
- * results with media, and any user messages sent after them.
- */
-export function answeredToolStepPrompt(
-  messages: ToolStepMessage[],
-  assistantIndex: number,
+function buildAnsweredToolStepPrompt(
+  blocks: AnthropicContentBlock[],
+  userBlocks: AnthropicContentBlock[],
   options: { otherModel?: boolean } = {},
 ): SdkUserPrompt {
-  const { blocks, userBlocks } = toolStepBlocks(messages, assistantIndex);
   const content: AnthropicContentBlock[] = [
     {
       type: "text",
@@ -823,16 +1054,147 @@ export function answeredToolStepPrompt(
   };
 }
 
+/**
+ * Prompt for tool results no parked turn waits for (proxy restart, cancelled
+ * or reaped park, superseded turn). The Claude process that made the calls
+ * is gone, so the turn is rebuilt: the history before the step is transferred
+ * as usual, and this prompt carries the step itself: the calls, their full
+ * results with media, and any user messages sent after them.
+ */
+export function answeredToolStepPrompt(
+  messages: ToolStepMessage[],
+  assistantIndex: number,
+  options: { otherModel?: boolean; resize?: boolean } = {},
+): SdkUserPrompt {
+  const { blocks, userBlocks } = toolStepBlocks(
+    messages,
+    assistantIndex,
+    options.resize ?? true,
+  );
+  return buildAnsweredToolStepPrompt(blocks, userBlocks, options);
+}
+
+/**
+ * Async variant of `answeredToolStepPrompt`: caps replay images before
+ * resizing (avoiding wasted subprocesses), resizes retained images without
+ * blocking the event loop, then re-applies the replay cap so PNGs that grew
+ * during resize still obey the byte budget (leaving user attachments outside
+ * the replay budget).
+ */
+export async function answeredToolStepPromptAsync(
+  messages: ToolStepMessage[],
+  assistantIndex: number,
+  options: { otherModel?: boolean } = {},
+): Promise<SdkUserPrompt> {
+  const { blocks, userBlocks } = toolStepBlocks(messages, assistantIndex, false);
+  const resizedBlocks = capReplayImages(await downscaleAnthropicBlocksAsync(blocks));
+  const resizedUserBlocks = await downscaleAnthropicBlocksAsync(userBlocks);
+  return buildAnsweredToolStepPrompt(resizedBlocks, resizedUserBlocks, options);
+}
+
 const HOST_STOP_NOTE =
   "If your session shows these calls as rejected, or the request as interrupted by the user, that came from the plugin (a reload, or a wait that timed out), not from the user: nobody asked you to stop.";
 
+const DEFAULT_REPLAY_MAX_IMAGES = 4;
+const DEFAULT_REPLAY_MAX_IMAGE_BYTES = 1_500_000;
+
+/**
+ * Max number of images kept in a rebuilt tool step.
+ * `0` omits all replayed images.
+ */
+export function replayMaxImages(): number {
+  const raw = process.env.OPENCODE_CLAUDE_REPLAY_MAX_IMAGES?.trim();
+  const parsed = raw ? Number(raw) : NaN;
+  return Number.isInteger(parsed) && parsed >= 0
+    ? parsed
+    : DEFAULT_REPLAY_MAX_IMAGES;
+}
+
+/**
+ * Max total base64 bytes kept in a rebuilt tool step.
+ * `0` means unlimited bytes (still bounded by `replayMaxImages()`).
+ */
+export function replayMaxImageBytes(): number {
+  const raw = process.env.OPENCODE_CLAUDE_REPLAY_MAX_IMAGE_BYTES?.trim();
+  const parsed = raw ? Number(raw) : NaN;
+  return Number.isInteger(parsed) && parsed >= 0
+    ? parsed
+    : DEFAULT_REPLAY_MAX_IMAGE_BYTES;
+}
+
+/**
+ * Keep only the newest images in a rebuilt tool step within the count and
+ * base64-byte budgets; replace older omitted images with a short note so a
+ * rebuild cannot dump megabytes of screenshots into a fresh cache write.
+ * Always keeps the newest image when `maxCount > 0`, and stops at the first
+ * older image that exceeds either budget so older images never outlive a
+ * newer one.
+ */
+function capReplayImages(blocks: AnthropicContentBlock[]): AnthropicContentBlock[] {
+  const maxCount = replayMaxImages();
+  const maxBytes = replayMaxImageBytes();
+  let kept = 0;
+  let bytes = 0;
+  let stopped = false;
+  const out = new Array<AnthropicContentBlock>(blocks.length);
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i]!;
+    if (block.type !== "image" || block.source.type !== "base64") {
+      out[i] = block;
+      continue;
+    }
+    const size = block.source.data.length;
+    const isNewest = kept === 0 && maxCount > 0;
+    const withinCount = kept < maxCount;
+    const withinBytes = maxBytes === 0 || bytes + size <= maxBytes;
+    if (!stopped && (isNewest || (withinCount && withinBytes))) {
+      kept++;
+      bytes += size;
+      out[i] = block;
+    } else {
+      stopped = true;
+      out[i] = {
+        type: "text",
+        text: "[image omitted from rebuilt tool step to save context/quota — re-read the file if still needed]",
+      };
+    }
+  }
+  return out;
+}
+
+function downscaleAnthropicBlocksSync(
+  blocks: AnthropicContentBlock[],
+): AnthropicContentBlock[] {
+  return blocks.map((block) => {
+    if (block.type !== "image" || block.source.type !== "base64") return block;
+    const resized = maybeDownscaleBase64Image(
+      block.source.data,
+      block.source.media_type,
+    );
+    if (resized.data === block.source.data && resized.mediaType === block.source.media_type) {
+      return block;
+    }
+    return {
+      type: "image" as const,
+      source: {
+        type: "base64" as const,
+        media_type: resized.mediaType,
+        data: resized.data,
+      },
+    };
+  });
+}
+
 /**
  * A tool step as content blocks: the step's text, each call with its full
- * result and media. User messages sent after the calls come separately.
+ * result and media (capped on images before resizing to protect context/quota
+ * and avoid wasting subprocess time on discarded images). User messages sent
+ * after the calls come separately.
  */
 function toolStepBlocks(
   messages: ToolStepMessage[],
   assistantIndex: number,
+  resize = true,
 ): { blocks: AnthropicContentBlock[]; userBlocks: AnthropicContentBlock[] } {
   const assistant = messages[assistantIndex]!;
   const blocks: AnthropicContentBlock[] = [];
@@ -848,7 +1210,9 @@ function toolStepBlocks(
   for (const [index, msg] of stepMessages.entries()) {
     if (msg?.role === "tool" && msg.tool_call_id) {
       const call = calls.get(msg.tool_call_id);
-      const result = openaiContentToAnthropicBlocks(decodeToolMessageContent(msg.content));
+      const result = openaiContentToAnthropicBlocks(decodeToolMessageContent(msg.content), {
+        resize: false,
+      });
       blocks.push(
         {
           type: "text",
@@ -856,18 +1220,25 @@ function toolStepBlocks(
         },
         ...(result.length > 0 ? result : [{ type: "text" as const, text: "(no output)" }]),
       );
-    } else if (msg && isSyntheticToolMediaMessage(msg, stepMessages[index - 1] ?? messages[assistantIndex])) {
+    } else if (msg && isSyntheticToolMediaAt(messages, assistantIndex + 1 + index)) {
       blocks.push(
         { type: "text", text: "Media attached to these tool results:" },
-        ...openaiContentToAnthropicBlocks(msg.content).filter(
+        ...openaiContentToAnthropicBlocks(msg.content, { resize: false }).filter(
           (b) => !(b.type === "text" && b.text.trim() === SYNTHETIC_TOOL_MEDIA_PROMPT),
         ),
       );
     } else if (msg?.role === "user") {
-      userBlocks.push(...openaiContentToAnthropicBlocks(msg.content));
+      userBlocks.push(...openaiContentToAnthropicBlocks(msg.content, { resize: false }));
     }
   }
-  return { blocks, userBlocks };
+  const capped = capReplayImages(blocks);
+  if (!resize) return { blocks: capped, userBlocks };
+  // Re-check the replay budget after resizing because anti-aliasing can make
+  // downscaled PNGs slightly larger in bytes; keep userBlocks outside the cap.
+  return {
+    blocks: capReplayImages(downscaleAnthropicBlocksSync(capped)),
+    userBlocks: downscaleAnthropicBlocksSync(userBlocks),
+  };
 }
 
 export async function* promptAsStream(
